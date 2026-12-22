@@ -1,650 +1,9 @@
 <!DOCTYPE html>
-<html lang="en"><head>
-<meta charset="UTF-8"><meta name="glean-text-binding" content="yjs"><script data-glean-runtime="text-binding">
-(() => {
-  const runtimeKey = Symbol.for("glean.text-binding.runtime");
-  const connectionKey = Symbol.for("glean.text-binding.connection");
-  if (window.GleanText || window[runtimeKey]) return;
-
-  // Same page-level decision as the host: the Yjs editor owns the whole page only when
-  // collaborative text editing is on and bind-text wrote its marker.
-  if (
-    window.GleanBridge?.getParams?.().get("collab") !== "1" ||
-    !document.head?.querySelector('meta[name="glean-text-binding"][content="yjs"]')
-  )
-    return;
-
-  const collaboration = window.GleanBridge?.collaboration;
-  const state = { bound: false, connection: undefined };
-  window[runtimeKey] = state;
-
-  if (collaboration && typeof collaboration.connect === "function") {
-    let connection = collaboration[connectionKey];
-    if (!connection) {
-      const originalConnect = collaboration.connect;
-      connection = {
-        connected: false,
-        doc: undefined,
-        provider: undefined,
-        bridgedDocs: new WeakSet(),
-      };
-      collaboration.connect = function (doc, ...args) {
-        if (connection.connected) {
-          if (doc === connection.doc) return connection.provider;
-          if (!connection.bridgedDocs.has(doc)) {
-            const { Y } = collaboration;
-            const bridgeOrigin = Symbol("glean-text-doc-bridge");
-            const textDoc = connection.doc;
-            Y.applyUpdate(doc, Y.encodeStateAsUpdate(textDoc), bridgeOrigin);
-            Y.applyUpdate(textDoc, Y.encodeStateAsUpdate(doc), bridgeOrigin);
-            textDoc.on("update", (update, origin) => {
-              if (origin !== bridgeOrigin) {
-                Y.applyUpdate(doc, update, bridgeOrigin);
-              }
-            });
-            doc.on("update", (update, origin) => {
-              if (origin !== bridgeOrigin) {
-                Y.applyUpdate(textDoc, update, bridgeOrigin);
-              }
-            });
-            connection.bridgedDocs.add(doc);
-          }
-          return connection.provider;
-        }
-
-        const provider = Reflect.apply(originalConnect, this, [doc, ...args]);
-        connection.connected = true;
-        connection.doc = doc;
-        connection.provider = provider;
-        return provider;
-      };
-      Object.defineProperty(collaboration, connectionKey, {
-        value: connection,
-      });
-    }
-    state.connection = connection;
-  }
-
-  const start = () => {
-    if (state.bound) return;
-    state.bound = true;
-
-    const allFields = Array.from(
-      document.querySelectorAll("[data-glean-edit-id]"),
-    );
-
-    if (!collaboration || typeof collaboration.connect !== "function") return;
-
-    if (!state.connection?.connected) {
-      collaboration.connect(new collaboration.Y.Doc());
-    }
-
-    const { doc, provider } = state.connection;
-    if (!doc || !provider) return;
-
-    const { Y } = collaboration;
-    const text = doc.getMap("glean:text");
-    const textSource = doc.getMap("glean:textSource");
-    const localOrigin = Symbol("glean-text-input");
-    const seedOrigin = Symbol("glean-text-seed");
-    const editIdOf = (field) => field.getAttribute("data-glean-edit-id");
-    // The nearest non-empty data-glean-id, as comment anchors record it.
-    const stableHostIdOf = (field) => {
-      for (let node = field; node && node !== document.body; node = node.parentElement) {
-        const id = node.getAttribute("data-glean-id");
-        if (id) return id;
-      }
-      return undefined;
-    };
-    const boundIds = new Set();
-    const fields = allFields.filter((field) => {
-      const id = editIdOf(field);
-      if (
-        !id ||
-        boundIds.has(id) ||
-        field.closest(
-          "a, button, input, select, textarea, [data-skip-annotation]",
-        )
-      )
-        return false;
-      boundIds.add(id);
-      return true;
-    });
-    const leafFields = new Set(
-      fields.filter((field) => !field.querySelector("*")),
-    );
-    const isLeaf = (field) => leafFields.has(field);
-    let undoManager;
-
-    window.GleanText = { doc, provider };
-
-    const observedTexts = new WeakMap();
-    const safeBlockHtml = (html) => {
-      const template = document.createElement("template");
-      template.innerHTML = html;
-      const allowed = new Set(
-        "b strong i em u s mark small sub sup code span a br abbr cite q time kbd var del ins".split(
-          " ",
-        ),
-      );
-      for (const element of template.content.querySelectorAll("*")) {
-        if (!allowed.has(element.tagName.toLowerCase())) return undefined;
-        for (const attribute of [...element.attributes]) {
-          const name = attribute.name.toLowerCase();
-          if (name.startsWith("on")) return undefined;
-          if (name === "href" || name === "src") {
-            const value = attribute.value.trim();
-            if (value.startsWith("#")) continue;
-            try {
-              const protocol = new URL(value, document.baseURI).protocol;
-              if (!["http:", "https:", "mailto:"].includes(protocol))
-                return undefined;
-            } catch {
-              return undefined;
-            }
-          }
-        }
-      }
-      return template.innerHTML;
-    };
-    const sourceDefaults = new Map();
-    for (const field of fields) {
-      const id = editIdOf(field);
-      const value = isLeaf(field)
-        ? (field.textContent ?? "")
-        : safeBlockHtml(field.innerHTML);
-      if (value !== undefined) sourceDefaults.set(id, value);
-    }
-    const textOffset = (field, node, offset) => {
-      if (node !== field && !field.contains(node)) return undefined;
-      const range = document.createRange();
-      range.selectNodeContents(field);
-      range.setEnd(node, offset);
-      return range.toString().length;
-    };
-    const transformOffset = (offset, delta) => {
-      let oldPosition = 0;
-      let transformed = offset;
-      for (const operation of delta) {
-        if (typeof operation.retain === "number")
-          oldPosition += operation.retain;
-        if (typeof operation.insert === "string" && oldPosition <= offset) {
-          transformed += operation.insert.length;
-        }
-        if (typeof operation.delete === "number") {
-          if (oldPosition < offset) {
-            const removedBeforeOffset = Math.min(
-              operation.delete,
-              offset - oldPosition,
-            );
-            transformed -= removedBeforeOffset;
-          }
-          oldPosition += operation.delete;
-        }
-      }
-      return Math.max(0, transformed);
-    };
-    const isStaleField = (id) =>
-      sourceDefaults.has(id) &&
-      textSource.has(id) &&
-      textSource.get(id) !== sourceDefaults.get(id);
-    // A map key keeps one value, so editors that each create their own Y.Text
-    // for a field's first edit lose all but one container and the text typed
-    // into the rest. The seed is written under a client ID derived from the
-    // field, its default and the entry it replaces, so every editor writes the
-    // same Yjs items, which merge, and their edits land in one shared Y.Text.
-    // IDs in [2^52, 2^53) stay clear of random 32-bit client IDs.
-    const seedClientId = (key) => {
-      let h1 = 0xdeadbeef;
-      let h2 = 0x41c6ce57;
-      for (let i = 0; i < key.length; i++) {
-        const code = key.charCodeAt(i);
-        h1 = Math.imul(h1 ^ code, 2654435761);
-        h2 = Math.imul(h2 ^ code, 1597334677);
-      }
-      h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507);
-      h1 ^= Math.imul(h2 ^ (h2 >>> 13), 3266489909);
-      h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507);
-      h2 ^= Math.imul(h1 ^ (h1 >>> 13), 3266489909);
-      return ((h2 & 0xfffff) + 0x100000) * 2 ** 32 + (h1 >>> 0);
-    };
-    const seedField = (field, id, sourceDefault) => {
-      const replaced = [text, textSource].map((map) => {
-        const last = map._map.get(id)?.lastId;
-        return last ? [last.client, last.clock] : null;
-      });
-      const seed = new Y.Doc();
-      try {
-        seed.clientID = seedClientId(
-          JSON.stringify([id, isLeaf(field), sourceDefault, ...replaced]),
-        );
-        Y.applyUpdate(seed, Y.encodeStateAsUpdate(doc));
-        // The value and its source stamp travel as one update: a peer that saw
-        // the value without the stamp would still treat a stale field as stale
-        // and reseed over this one.
-        seed.transact(() => {
-          seed
-            .getMap("glean:text")
-            .set(id, isLeaf(field) ? new Y.Text(sourceDefault) : sourceDefault);
-          seed.getMap("glean:textSource").set(id, sourceDefault);
-        });
-        // Outside localOrigin so Undo reverts to the HTML baseline.
-        Y.applyUpdate(
-          doc,
-          Y.encodeStateAsUpdate(seed, Y.encodeStateVector(doc)),
-          seedOrigin,
-        );
-      } finally {
-        seed.destroy();
-      }
-    };
-    const renderField = (field) => {
-      const id = editIdOf(field);
-      const value = text.get(id);
-      if (value === undefined) return;
-      // A changed HTML default is not applied until an editor edits the field, so
-      // viewers keep the new default instead of the outdated stored text.
-      if (isStaleField(id)) return;
-      if (
-        isLeaf(field) &&
-        value instanceof Y.Text &&
-        field.textContent !== value.toString()
-      ) {
-        field.textContent = value.toString();
-      } else if (!isLeaf(field) && typeof value === "string") {
-        const safe = safeBlockHtml(value);
-        if (safe !== undefined && field.innerHTML !== safe)
-          field.innerHTML = safe;
-      }
-    };
-    const render = (onlyField, force = false) => {
-      for (const field of fields) {
-        if (onlyField && field !== onlyField) continue;
-        if (!force && field === document.activeElement) continue;
-        renderField(field);
-      }
-    };
-    const observeLeafText = (field) => {
-      const value = text.get(editIdOf(field));
-      const observed = observedTexts.get(field);
-      if (
-        !isLeaf(field) ||
-        !(value instanceof Y.Text) ||
-        observed?.value === value
-      )
-        return;
-      if (observed) observed.value.unobserve(observed.listener);
-      const listener = (event) => {
-        const id = editIdOf(field);
-        if (text.get(id) !== value || isStaleField(id)) return;
-        if (event.transaction.origin === localOrigin) return;
-        const next = value.toString();
-        if (field !== document.activeElement) {
-          field.textContent = next;
-          return;
-        }
-        const selection = document.getSelection();
-        const anchor =
-          selection?.anchorNode &&
-          textOffset(field, selection.anchorNode, selection.anchorOffset);
-        const focus =
-          selection?.focusNode &&
-          textOffset(field, selection.focusNode, selection.focusOffset);
-        if (anchor === undefined || focus === undefined) {
-          field.textContent = next;
-          return;
-        }
-        const anchorOffset = Math.min(
-          next.length,
-          transformOffset(anchor, event.delta),
-        );
-        const focusOffset = Math.min(
-          next.length,
-          transformOffset(focus, event.delta),
-        );
-        field.textContent = next;
-        const textNode =
-          field.firstChild ?? field.appendChild(document.createTextNode(""));
-        selection.setBaseAndExtent(
-          textNode,
-          anchorOffset,
-          textNode,
-          focusOffset,
-        );
-      };
-      observedTexts.set(field, { listener, value });
-      value.observe(listener);
-    };
-
-    const hasEditRole = () =>
-      provider.synced &&
-      ["owner", "editor"].includes(provider.connectionContext?.role) &&
-      provider.connectionContext?.canEdit === true;
-
-    const canEdit = () =>
-      hasEditRole() &&
-      document.documentElement.getAttribute(
-        "data-glean-html-annotation-mode",
-      ) === "true" &&
-      document.documentElement.getAttribute("data-glean-html-edit-tool") ===
-        "true";
-
-    const updateAccess = () => {
-      const editable = canEdit();
-      fields.forEach((field) => {
-        const id = editIdOf(field);
-        if (editable && sourceDefaults.has(id)) {
-          field.setAttribute("contenteditable", "plaintext-only");
-        } else {
-          if (field === document.activeElement && field instanceof HTMLElement)
-            field.blur();
-          field.removeAttribute("contenteditable");
-        }
-      });
-      presence?.schedule();
-    };
-
-    // Other editors' carets. The local selection is published to Yjs awareness
-    // as relative positions in the field's Y.Text, so it stays put under their
-    // edits, and is drawn into a fixed overlay while this user is in Edit mode.
-    const presence = (() => {
-      const awareness = provider.awareness;
-      if (!awareness) return;
-      const cursorKey = "glean:textCursor";
-      const fieldById = new Map(fields.map((field) => [editIdOf(field), field]));
-      let layer;
-      let frame;
-
-      const publish = () => {
-        const field = document.activeElement;
-        const selection = document.getSelection();
-        const context = provider.connectionContext;
-        let cursor = null;
-        if (canEdit() && context && isLeaf(field) && selection?.anchorNode) {
-          const value = text.get(editIdOf(field));
-          const anchor = textOffset(field, selection.anchorNode, selection.anchorOffset);
-          const head = textOffset(field, selection.focusNode, selection.focusOffset);
-          if (
-            value instanceof Y.Text &&
-            anchor !== undefined &&
-            head !== undefined &&
-            field.textContent === value.toString()
-          ) {
-            const at = (index) =>
-              Y.relativePositionToJSON(
-                Y.createRelativePositionFromTypeIndex(value, index),
-              );
-            cursor = {
-              id: editIdOf(field),
-              anchor: at(anchor),
-              head: at(head),
-              name: context.userName,
-              color: context.userColor,
-              // Lets the host's presence avatars scroll to this caret, revealing its stable host first when a
-              // viewer's page hides or has not rendered the field.
-              userId: context.userId,
-              hostId: stableHostIdOf(field),
-            };
-          }
-        }
-        const current = awareness.getLocalState()?.[cursorKey] ?? null;
-        if (JSON.stringify(current) !== JSON.stringify(cursor))
-          awareness.setLocalStateField(cursorKey, cursor);
-      };
-
-      // Leaf fields hold only text nodes, so a text index maps straight to one.
-      const pointAt = (field, index) => {
-        for (const node of field.childNodes) {
-          if (node.nodeType !== Node.TEXT_NODE) continue;
-          if (index <= node.length) return [node, index];
-          index -= node.length;
-        }
-        return [field, field.childNodes.length];
-      };
-      const indexOf = (value, position) => {
-        const absolute = Y.createAbsolutePositionFromRelativePosition(
-          Y.createRelativePositionFromJSON(position),
-          doc,
-        );
-        return absolute?.type === value ? absolute.index : undefined;
-      };
-      const ensureLayer = () => {
-        if (layer) return layer;
-        const host = document.createElement("div");
-        host.setAttribute("data-skip-annotation", "");
-        host.setAttribute("aria-hidden", "true");
-        host.style.cssText =
-          "all:initial;position:fixed;inset:0;pointer-events:none;z-index:2147483647";
-        const shadow = host.attachShadow({ mode: "open" });
-        shadow.innerHTML = `<style>
-          div { position: absolute; }
-          .selection { opacity: .2; }
-          .caret { width: 2px; }
-          .label { position: absolute; bottom: 100%; left: -1px; padding: 1px 4px;
-            border-radius: 3px; color: #fff; font: 11px/14px system-ui, sans-serif;
-            white-space: nowrap; }
-        </style>`;
-        layer = document.createElement("div");
-        layer.style.cssText = "position:absolute;inset:0";
-        shadow.append(layer);
-        document.body.append(host);
-        return layer;
-      };
-      const render = () => {
-        layer?.replaceChildren();
-        if (!canEdit()) return;
-        for (const [clientId, state] of awareness.getStates()) {
-          const cursor = state?.[cursorKey];
-          if (clientId === awareness.clientID || !cursor) continue;
-          try {
-            const field = fieldById.get(cursor.id);
-            const value = field && text.get(cursor.id);
-            if (!isLeaf(field) || !(value instanceof Y.Text)) continue;
-            const anchor = indexOf(value, cursor.anchor);
-            const head = indexOf(value, cursor.head);
-            if (anchor === undefined || head === undefined) continue;
-            // Carets inside scrolled or clipped containers stay inside them.
-            const clip = { left: 0, top: 0, right: innerWidth, bottom: innerHeight };
-            for (let element = field.parentElement; element; element = element.parentElement) {
-              if (getComputedStyle(element).overflow === "visible") continue;
-              const rect = element.getBoundingClientRect();
-              clip.left = Math.max(clip.left, rect.left);
-              clip.top = Math.max(clip.top, rect.top);
-              clip.right = Math.min(clip.right, rect.right);
-              clip.bottom = Math.min(clip.bottom, rect.bottom);
-            }
-            // Peer-controlled: only ever assigned through backgroundColor, which
-            // rejects anything but a color, so it cannot add declarations or URLs.
-            const color = (typeof cursor.color === "string" && cursor.color) || "#2563eb";
-            const draw = (rect, className) => {
-              const left = Math.max(rect.left, clip.left);
-              const top = Math.max(rect.top, clip.top);
-              const right = Math.min(rect.right, clip.right);
-              const bottom = Math.min(rect.bottom, clip.bottom);
-              if (right <= left || bottom <= top) return;
-              const box = document.createElement("div");
-              box.className = className;
-              box.style.cssText = `left:${left}px;top:${top}px;width:${right - left}px;height:${bottom - top}px`;
-              box.style.backgroundColor = color;
-              ensureLayer().append(box);
-              return box;
-            };
-            const range = document.createRange();
-            range.setStart(...pointAt(field, Math.min(anchor, head)));
-            range.setEnd(...pointAt(field, Math.max(anchor, head)));
-            for (const rect of range.getClientRects()) draw(rect, "selection");
-            range.setStart(...pointAt(field, head));
-            range.collapse(true);
-            // An empty field has no text rect; stand at its start edge instead.
-            const at = range.getClientRects()[0] ?? field.getBoundingClientRect();
-            const marker = draw(
-              { left: at.left, top: at.top, right: at.left + 2, bottom: at.bottom },
-              "caret",
-            );
-            if (!marker) continue;
-            const label = document.createElement("span");
-            label.className = "label";
-            label.textContent = cursor.name || "Collaborator";
-            label.style.backgroundColor = color;
-            marker.append(label);
-          } catch {
-            // A peer's cursor may be malformed or refer to text that no longer exists.
-          }
-        }
-      };
-      const schedule = () => {
-        frame ??= requestAnimationFrame(() => {
-          frame = undefined;
-          publish();
-          render();
-        });
-      };
-      awareness.on("change", schedule);
-      for (const type of ["selectionchange", "focusin", "focusout", "scroll"])
-        document.addEventListener(type, schedule, true);
-      window.addEventListener("resize", schedule);
-      return { schedule };
-    })();
-
-    fields.forEach((field) => {
-      field.addEventListener("input", () => {
-        if (!canEdit()) return;
-        const id = editIdOf(field);
-        const next = isLeaf(field)
-          ? (field.textContent ?? "")
-          : safeBlockHtml(field.innerHTML);
-        if (next === undefined) {
-          render();
-          return;
-        }
-        const sourceDefault = sourceDefaults.get(id);
-        let current = text.get(id);
-        if (current === undefined || isStaleField(id)) {
-          if (next === sourceDefault) return;
-          if (sourceDefault !== undefined) {
-            seedField(field, id, sourceDefault);
-            current = text.get(id);
-          }
-        } else if (!textSource.has(id) && sourceDefault !== undefined) {
-          doc.transact(() => {
-            textSource.set(id, sourceDefault);
-          }, seedOrigin);
-        }
-        doc.transact(() => {
-          if (current === undefined) {
-            text.set(id, isLeaf(field) ? new Y.Text(next) : next);
-            return;
-          }
-          if (!isLeaf(field)) {
-            text.set(id, next);
-            return;
-          }
-          if (!(current instanceof Y.Text)) return;
-
-          const previous = current.toString();
-          let prefix = 0;
-          while (
-            prefix < previous.length &&
-            prefix < next.length &&
-            previous[prefix] === next[prefix]
-          ) {
-            prefix += 1;
-          }
-
-          let suffix = 0;
-          while (
-            suffix < previous.length - prefix &&
-            suffix < next.length - prefix &&
-            previous[previous.length - 1 - suffix] ===
-              next[next.length - 1 - suffix]
-          ) {
-            suffix += 1;
-          }
-
-          const removed = previous.length - prefix - suffix;
-          const inserted = next.slice(prefix, next.length - suffix);
-          if (removed > 0) current.delete(prefix, removed);
-          if (inserted.length > 0) current.insert(prefix, inserted);
-        }, localOrigin);
-      });
-      field.addEventListener("keydown", (event) => {
-        if (canEdit() && undoManager && (event.metaKey || event.ctrlKey)) {
-          const key = event.key.toLowerCase();
-          if (key === "z") {
-            event.preventDefault();
-            if (event.shiftKey) undoManager.redo();
-            else undoManager.undo();
-            return;
-          }
-          if (key === "y") {
-            event.preventDefault();
-            undoManager.redo();
-            return;
-          }
-        }
-        if (event.key === "Enter") {
-          event.preventDefault();
-          field.blur();
-        }
-      });
-      field.addEventListener("blur", () => render(field, true));
-      field.addEventListener("paste", (event) => {
-        if (!canEdit()) return;
-        event.preventDefault();
-        const value = event.clipboardData?.getData("text/plain") ?? "";
-        document.execCommand("insertText", false, value);
-      });
-    });
-
-    fields.forEach(observeLeafText);
-    text.observeDeep((_events, transaction) => {
-      fields.forEach(observeLeafText);
-      if (
-        transaction.origin !== localOrigin &&
-        transaction.origin !== seedOrigin
-      ) {
-        render(undefined, transaction.origin === undoManager);
-      }
-      presence?.schedule();
-    });
-    // Untouched fields render from HTML defaults and are seeded lazily on edit,
-    // so viewing an artifact never writes to Yjs or triggers a version bump.
-    const initialize = () => {
-      if (!provider.synced) return;
-      undoManager ??= new Y.UndoManager(text, {
-        trackedOrigins: new Set([localOrigin]),
-      });
-      render();
-    };
-    provider.on("sync", (synced) => {
-      if (synced) initialize();
-      updateAccess();
-    });
-    provider.on("connection-context", () => {
-      initialize();
-      updateAccess();
-    });
-
-    if (provider.synced) initialize();
-    updateAccess();
-    new MutationObserver(updateAccess).observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: [
-        "data-glean-html-annotation-mode",
-        "data-glean-html-edit-tool",
-      ],
-    });
-  };
-
-  if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", start, { once: true });
-  } else {
-    start();
-  }
-})();
-</script>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<meta name="glean-artifact-type" content="web_design">
+
 <meta name="description" content="Praveen Kumar T writes practical notes on enterprise infrastructure, architecture, modernization, and migration.">
 <title>Praveen Kumar T · Notes on modernizing enterprise infrastructure</title>
 <style>
@@ -835,13 +194,13 @@ footer .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; g
   .monogram { background: #1c5d55 !important; color: #fff !important; }
 }
 </style>
-<meta name="glean-provenance" content="{&quot;generation_id&quot;:&quot;77b07c647f8042d19dbd6e18d6e71f29.4&quot;,&quot;generated_at&quot;:&quot;2026-12-22T19:44:44Z&quot;,&quot;model&quot;:&quot;Glean Assistant 577.68&quot;}"></head>
+</head>
 <body>
 
-<header class="topbar" data-glean-id="site-header">
+<header class="topbar">
   <div class="wrap">
     <a class="wordmark" href="#top">Praveen Kumar T<span>.</span></a>
-    <nav class="nav" aria-label="Main" data-glean-edit-id="t-2255ae4d">
+    <nav class="nav" aria-label="Main">
       <a href="#writing">Writing</a>
       <a href="#about">About</a>
       <a href="#contact" class="hide-sm">Contact</a>
@@ -850,94 +209,94 @@ footer .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; g
 </header>
 
 <main id="top">
-  <section class="hero" data-glean-id="hero">
+  <section class="hero">
     <div class="wrap">
-      <p class="hero-kicker rise" data-glean-id="hero-kicker" data-glean-edit-id="t-21127f2c">Field notes on enterprise infrastructure</p>
-      <h1 class="rise d1" data-glean-id="hero-headline" data-glean-edit-id="t-028cd715">Modernizing infrastructure is mostly about <em>people agreeing</em>.</h1>
-      <p class="hero-sub rise d2" data-glean-id="hero-sub" data-glean-edit-id="t-6555cd46">I'm Praveen. I help organizations design, modernize, and migrate enterprise infrastructure, and I write about what actually makes that work go well.</p>
-      <div class="cta-row rise d3" data-glean-id="hero-ctas" data-glean-edit-id="t-93bfb8db">
+      <p class="hero-kicker rise">Field notes on enterprise infrastructure</p>
+      <h1 class="rise d1">Modernizing infrastructure is mostly about <em>people agreeing</em>.</h1>
+      <p class="hero-sub rise d2">I'm Praveen. I help organizations design, modernize, and migrate enterprise infrastructure, and I write about what actually makes that work go well.</p>
+      <div class="cta-row rise d3">
         <a class="btn" href="agentic-ai.html">Read the latest article <span aria-hidden="true">→</span></a>
         <a class="btn btn-quiet" href="#about">About me</a>
       </div>
     </div>
   </section>
 
-  <section class="block" id="writing" data-glean-id="section-writing">
+  <section class="block" id="writing">
     <div class="wrap">
-      <p class="section-label" data-glean-id="writing-label" data-glean-edit-id="t-987d8d51">Writing</p>
-      <h2 class="section-title" data-glean-id="writing-title" data-glean-edit-id="t-e63dcb39">Latest from the notebook</h2>
+      <p class="section-label">Writing</p>
+      <h2 class="section-title">Latest from the notebook</h2>
       <div class="writing-grid">
         <div class="posts">
-        <a class="feature" href="agentic-ai.html" data-glean-id="post-card-agentic-ai">
+        <a class="feature" href="agentic-ai.html">
           <p class="meta"><span class="post-tag">New</span>December 2026 · 20 min read</p>
           <h3>AI Agents in Production: How to Make Them Useful, Safe and Affordable</h3>
           <p class="excerpt">How teams are using AI agents, and how to take them to production safely, keep token costs in check, and prove they work with evals.</p>
           <span class="read">Read the article →</span>
         </a>
-        <a class="feature secondary" href="ai-models.html" data-glean-id="post-card-ai-models">
+        <a class="feature secondary" href="ai-models.html">
           <p class="meta">December 2026 · 11 min read</p>
           <h3>How AI Models Actually Work, and How Claude, ChatGPT and Gemini Compare</h3>
           <p class="excerpt">A plain-language look at the transformer, the design behind almost every modern AI chatbot, and a practical guide to the models you can pick today in Claude, ChatGPT and Gemini.</p>
           <span class="read">Read the article →</span>
         </a>
-        <a class="feature secondary" href="#article" data-glean-id="post-card-modernization">
+        <a class="feature secondary" href="#article">
           <p class="meta">December 2026 · 4 min read</p>
           <h3>What I Wish Teams Asked Before Starting an Infrastructure Modernization Project</h3>
           <p class="excerpt">Most modernization projects don't struggle because of the technology. The trouble starts earlier, when everyone agrees to "modernize" and walks out with a different picture of what that means.</p>
           <span class="read">Read the article →</span>
         </a>
         </div>
-        <aside class="upnext" data-glean-id="up-next">
-          <h3 data-glean-edit-id="t-a664f02a">On my list</h3>
-          <p data-glean-edit-id="t-ac0719ff">Ideas I'm working on next.</p>
+        <aside class="upnext">
+          <h3>On my list</h3>
+          <p>Ideas I'm working on next.</p>
           <ul>
-            <li data-glean-id="up-next-discovery" data-glean-edit-id="t-ec81833e">Why discovery is the most underrated part of a migration</li>
-            <li data-glean-id="up-next-runbooks" data-glean-edit-id="t-b6e99ba6">Writing runbooks people will actually use at 2 a.m.</li>
-            <li data-glean-id="up-next-capacity" data-glean-edit-id="t-0f690154">Capacity planning without the guesswork</li>
+            <li>Why discovery is the most underrated part of a migration</li>
+            <li>Writing runbooks people will actually use at 2 a.m.</li>
+            <li>Capacity planning without the guesswork</li>
           </ul>
         </aside>
       </div>
     </div>
   </section>
 
-  <section class="block" id="article" data-glean-id="section-article">
+  <section class="block" id="article">
     <div class="wrap">
       <article class="article-shell">
         <header class="article-head">
-          <p class="section-label" data-glean-id="article-label" data-glean-edit-id="t-f871af2e">Infrastructure modernization</p>
-          <h2 data-glean-id="article-title" data-glean-edit-id="t-8d929c05">What I Wish Teams Asked Before Starting an Infrastructure Modernization Project</h2>
-          <div class="byline" data-glean-id="article-byline" data-glean-edit-id="t-59e08c63"><strong>Praveen Kumar T</strong><span>December 2026</span><span>4 min read</span></div>
+          <p class="section-label">Infrastructure modernization</p>
+          <h2>What I Wish Teams Asked Before Starting an Infrastructure Modernization Project</h2>
+          <div class="byline"><strong>Praveen Kumar T</strong><span>December 2026</span><span>4 min read</span></div>
         </header>
-        <div class="article-body" data-glean-id="article-body">
-<p class="art-lede" data-glean-id="art-p-01" data-glean-edit-id="t-bc3e810b">Most modernization projects I've been part of didn't struggle because of the technology. The technology usually did what it said on the box. The trouble started earlier, in meetings where everyone nodded along to the word "modernize" and walked out with a different picture of what it meant.</p>
-<p data-glean-id="art-p-02" data-glean-edit-id="t-5b4cea53">I've seen that gap cost weeks. Sometimes more. So these days, before anyone opens a design tool or drafts a migration schedule, I try to get a handful of questions answered. None of them are clever. They're just easy to skip when there's pressure to show progress.</p>
-<h3 class="art-h" data-glean-id="art-h-modernize-is-not-a-goal" data-glean-edit-id="t-d3157724">"Modernize" is not a goal</h3>
-<p data-glean-id="art-p-03" data-glean-edit-id="t-8910c5ed">Ask five people on a project why it exists and you'll often get five answers. Operations wants fewer late-night calls. Security wants a cleaner control story. Finance wants predictable costs. The application team just wants the infrastructure to stop getting in their way.</p>
-<p data-glean-id="art-p-04" data-glean-edit-id="t-abe478b5">All fair. But if nobody writes those down and ranks them, every trade-off later turns into an argument. I like to push for plain-language outcomes, the kind you could explain to someone outside IT. "Routine maintenance shouldn't need a weekend." "We should be able to tell, within a day, whether we have room for a new workload." If you can't tell whether you got there, the goal is probably still too vague.</p>
-<h3 class="art-h" data-glean-id="art-h-your-inventory-is-probably-wrong-a-littl" data-glean-edit-id="t-300dbcb6">Your inventory is probably wrong (a little)</h3>
-<p data-glean-id="art-p-05" data-glean-edit-id="t-913fe736">Not badly wrong. Just wrong enough to hurt.</p>
-<p data-glean-id="art-p-06" data-glean-edit-id="t-b280e686">Every environment has the server nobody remembers building, the dependency that lives in one engineer's head, and the job that runs once a quarter and breaks something when it doesn't. Discovery is how you find those before they find you.</p>
-<p data-glean-id="art-p-07" data-glean-edit-id="t-e54b61eb">You won't know everything up front, and that's fine. What matters is being honest about what you know, what you're assuming, and what you still need to check. I'd much rather see a list of open questions on day one than a confident plan that quietly rests on guesses.</p>
-<h3 class="art-h" data-glean-id="art-h-decide-who-decides" data-glean-edit-id="t-a13466d6">Decide who decides</h3>
-<p data-glean-id="art-p-08" data-glean-edit-id="t-20f5ee07">This one sounds bureaucratic. It isn't.</p>
-<p data-glean-id="art-p-09" data-glean-edit-id="t-16974fcd">Modernization cuts across teams that don't usually have to agree on much. When the target design needs sign-off, who signs? When an application owner says "not this quarter," who breaks the tie? When a security requirement collides with the go-live date, whose call is it?</p>
-<p data-glean-id="art-p-10" data-glean-edit-id="t-d985f553">If those names aren't agreed early, the decisions don't go away. They just get made late, under pressure, by whoever happens to be on the call.</p>
-<h3 class="art-h" data-glean-id="art-h-agree-on-what-safe-looks-like-before-the" data-glean-edit-id="t-57625018">Agree on what "safe" looks like before the change window</h3>
-<p data-glean-id="art-p-11" data-glean-edit-id="t-08d42199">I've been in change windows where the plan was a beautifully detailed list of steps and said almost nothing about how we'd know it worked. That's backwards.</p>
-<p data-glean-id="art-p-12" data-glean-edit-id="t-97ca543d">Before a change, the team should know what has to be true to go ahead. After it, they should know exactly what they'll check. Is the service healthy? Is monitoring seeing it? Can the right people get in? Does it actually do what users need? And someone should clearly own the call to stop. Nobody wants to negotiate that at 2 a.m. Settle it at 2 p.m., a week earlier.</p>
-<h3 class="art-h" data-glean-id="art-h-deployed-isn-t-done" data-glean-edit-id="t-3c199090">Deployed isn't done</h3>
-<p data-glean-id="art-p-13" data-glean-edit-id="t-6ba32fae">In my experience, this is the one teams skip most often. The project wraps up, the new platform is running, and the people who'll support it for the next five years are seeing half of it for the first time.</p>
-<p data-glean-id="art-p-14" data-glean-edit-id="t-e53a3cdf">Operational readiness belongs in the plan from the start. Documentation people will actually read. Monitoring that alerts the right team. Backup and recovery that's been tested, not just configured. A real handover, with time for questions. If the support team doesn't feel ready, the project isn't finished, whatever the timeline says.</p>
-<h3 class="art-h" data-glean-id="art-h-say-out-loud-what-you-re-not-doing" data-glean-edit-id="t-1ac1377a">Say out loud what you're not doing</h3>
-<p data-glean-id="art-p-15" data-glean-edit-id="t-8ea9d7c1">Every project has edges. Some applications will stay where they are for now. Some clean-up work will wait. Some nice-to-haves belong in phase two.</p>
-<p data-glean-id="art-p-16" data-glean-edit-id="t-7beb3c7b">That's normal. The trouble comes from leaving it unsaid, because then everyone fills the gap with their own assumption. Write down what's out of scope, why, and what would bring it back in. A clear "not yet" saves a lot of awkward conversations later.</p>
-<h3 class="art-h" data-glean-id="art-h-the-unglamorous-part-is-the-important-pa" data-glean-edit-id="t-181b08c6">The unglamorous part is the important part</h3>
-<p data-glean-id="art-p-17" data-glean-edit-id="t-141ebc0b">None of this is exciting. Nobody gets applause for a well-kept decision log. But these conversations are often what separate projects that feel calm from projects that feel like one long fire drill.</p>
-<p data-glean-id="art-p-18" data-glean-edit-id="t-9dfc7a47">The technology will keep changing. The need to agree on why you're changing it, and how you'll know it went well, won't.</p>
-<p data-glean-id="art-p-19" data-glean-edit-id="t-2a9a415b">If you've been through a modernization project yourself, I'd love to hear which of these you'd add to, or which one you learned the hard way.</p>
-<p class="art-disclaimer" data-glean-id="art-disclaimer" data-glean-edit-id="t-19ef4a60">The views here are my own, drawn from general experience rather than any specific client or employer.</p>
+        <div class="article-body">
+<p class="art-lede">Most modernization projects I've been part of didn't struggle because of the technology. The technology usually did what it said on the box. The trouble started earlier, in meetings where everyone nodded along to the word "modernize" and walked out with a different picture of what it meant.</p>
+<p>I've seen that gap cost weeks. Sometimes more. So these days, before anyone opens a design tool or drafts a migration schedule, I try to get a handful of questions answered. None of them are clever. They're just easy to skip when there's pressure to show progress.</p>
+<h3 class="art-h">"Modernize" is not a goal</h3>
+<p>Ask five people on a project why it exists and you'll often get five answers. Operations wants fewer late-night calls. Security wants a cleaner control story. Finance wants predictable costs. The application team just wants the infrastructure to stop getting in their way.</p>
+<p>All fair. But if nobody writes those down and ranks them, every trade-off later turns into an argument. I like to push for plain-language outcomes, the kind you could explain to someone outside IT. "Routine maintenance shouldn't need a weekend." "We should be able to tell, within a day, whether we have room for a new workload." If you can't tell whether you got there, the goal is probably still too vague.</p>
+<h3 class="art-h">Your inventory is probably wrong (a little)</h3>
+<p>Not badly wrong. Just wrong enough to hurt.</p>
+<p>Every environment has the server nobody remembers building, the dependency that lives in one engineer's head, and the job that runs once a quarter and breaks something when it doesn't. Discovery is how you find those before they find you.</p>
+<p>You won't know everything up front, and that's fine. What matters is being honest about what you know, what you're assuming, and what you still need to check. I'd much rather see a list of open questions on day one than a confident plan that quietly rests on guesses.</p>
+<h3 class="art-h">Decide who decides</h3>
+<p>This one sounds bureaucratic. It isn't.</p>
+<p>Modernization cuts across teams that don't usually have to agree on much. When the target design needs sign-off, who signs? When an application owner says "not this quarter," who breaks the tie? When a security requirement collides with the go-live date, whose call is it?</p>
+<p>If those names aren't agreed early, the decisions don't go away. They just get made late, under pressure, by whoever happens to be on the call.</p>
+<h3 class="art-h">Agree on what "safe" looks like before the change window</h3>
+<p>I've been in change windows where the plan was a beautifully detailed list of steps and said almost nothing about how we'd know it worked. That's backwards.</p>
+<p>Before a change, the team should know what has to be true to go ahead. After it, they should know exactly what they'll check. Is the service healthy? Is monitoring seeing it? Can the right people get in? Does it actually do what users need? And someone should clearly own the call to stop. Nobody wants to negotiate that at 2 a.m. Settle it at 2 p.m., a week earlier.</p>
+<h3 class="art-h">Deployed isn't done</h3>
+<p>In my experience, this is the one teams skip most often. The project wraps up, the new platform is running, and the people who'll support it for the next five years are seeing half of it for the first time.</p>
+<p>Operational readiness belongs in the plan from the start. Documentation people will actually read. Monitoring that alerts the right team. Backup and recovery that's been tested, not just configured. A real handover, with time for questions. If the support team doesn't feel ready, the project isn't finished, whatever the timeline says.</p>
+<h3 class="art-h">Say out loud what you're not doing</h3>
+<p>Every project has edges. Some applications will stay where they are for now. Some clean-up work will wait. Some nice-to-haves belong in phase two.</p>
+<p>That's normal. The trouble comes from leaving it unsaid, because then everyone fills the gap with their own assumption. Write down what's out of scope, why, and what would bring it back in. A clear "not yet" saves a lot of awkward conversations later.</p>
+<h3 class="art-h">The unglamorous part is the important part</h3>
+<p>None of this is exciting. Nobody gets applause for a well-kept decision log. But these conversations are often what separate projects that feel calm from projects that feel like one long fire drill.</p>
+<p>The technology will keep changing. The need to agree on why you're changing it, and how you'll know it went well, won't.</p>
+<p>If you've been through a modernization project yourself, I'd love to hear which of these you'd add to, or which one you learned the hard way.</p>
+<p class="art-disclaimer">The views here are my own, drawn from general experience rather than any specific client or employer.</p>
         </div>
-        <div class="article-foot" data-glean-id="article-foot" data-glean-edit-id="t-9f6fa3b2">
+        <div class="article-foot">
           <a class="btn" href="#contact">Share your take</a>
           <a class="btn btn-quiet" href="#writing">Back to writing</a>
         </div>
@@ -945,23 +304,23 @@ footer .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; g
     </div>
   </section>
 
-  <section class="block" id="about" data-glean-id="section-about">
+  <section class="block" id="about">
     <div class="wrap">
-      <p class="section-label" data-glean-id="about-label" data-glean-edit-id="t-ef7b7d94">About</p>
+      <p class="section-label">About</p>
       <div class="about-grid">
-        <div data-glean-id="about-profile">
-          <div class="monogram" aria-hidden="true" data-glean-edit-id="t-52d9db0c">PK</div>
+        <div>
+          <div class="monogram" aria-hidden="true">PK</div>
           <ul class="about-facts">
-            <li data-glean-id="fact-role" data-glean-edit-id="t-cb500fe2">Senior Technical Consultant</li>
-            <li data-glean-id="fact-focus" data-glean-edit-id="t-6142096d">Data center and cloud infrastructure</li>
-            <li data-glean-id="fact-location" data-glean-edit-id="t-dd7bae39">Based in India</li>
+            <li>Senior Technical Consultant</li>
+            <li>Data center and cloud infrastructure</li>
+            <li>Based in India</li>
           </ul>
         </div>
-        <div class="about-copy" data-glean-id="about-copy">
-          <p data-glean-edit-id="t-748b52d2">I spend my days helping enterprises figure out what their infrastructure should look like next, and then helping them get there safely.</p>
-          <p data-glean-edit-id="t-eebf84a9">My work covers architecture, modernization, and migration across enterprise cloud and data center environments. A lot of it is hands-on: designing, deploying, validating, and sizing platforms alongside the teams who'll run them.</p>
-          <p data-glean-edit-id="t-3c075cdb">I started writing because the most useful lessons from that work rarely make it into documentation. They live in meeting rooms, change windows, and post-project conversations. This site is where I write them down.</p>
-          <div class="topics" data-glean-id="about-topics" data-glean-edit-id="t-b2c1f54f">
+        <div class="about-copy">
+          <p>I spend my days helping enterprises figure out what their infrastructure should look like next, and then helping them get there safely.</p>
+          <p>My work covers architecture, modernization, and migration across enterprise cloud and data center environments. A lot of it is hands-on: designing, deploying, validating, and sizing platforms alongside the teams who'll run them.</p>
+          <p>I started writing because the most useful lessons from that work rarely make it into documentation. They live in meeting rooms, change windows, and post-project conversations. This site is where I write them down.</p>
+          <div class="topics">
             <span class="topic">Architecture</span>
             <span class="topic">Modernization</span>
             <span class="topic">Migration</span>
@@ -973,12 +332,12 @@ footer .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; g
     </div>
   </section>
 
-  <section class="block contact" id="contact" data-glean-id="section-contact">
+  <section class="block contact" id="contact">
     <div class="wrap">
-      <p class="section-label" data-glean-id="contact-label" data-glean-edit-id="t-79c75dd2">Contact</p>
-      <h2 data-glean-id="contact-title" data-glean-edit-id="t-fb8a0c86">Working through a modernization? Let's talk.</h2>
-      <p data-glean-id="contact-copy" data-glean-edit-id="t-b6ae9a28">I'm always happy to compare notes with people doing this work. If an article sparked a thought, or you have a topic you'd like me to write about, reach out.</p>
-      <div class="cta-row" data-glean-id="contact-ctas" data-glean-edit-id="t-d5835882">
+      <p class="section-label">Contact</p>
+      <h2>Working through a modernization? Let's talk.</h2>
+      <p>I'm always happy to compare notes with people doing this work. If an article sparked a thought, or you have a topic you'd like me to write about, reach out.</p>
+      <div class="cta-row">
         <a class="btn" href="mailto:you@yourdomain.com">Email me</a>
         <a class="btn btn-quiet" href="https://www.linkedin.com/" target="_blank" rel="noopener">Connect on LinkedIn</a>
       </div>
@@ -986,25 +345,11 @@ footer .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; g
   </section>
 </main>
 
-<footer data-glean-id="site-footer">
-  <div class="wrap" data-glean-edit-id="t-5ceed759">
+<footer>
+  <div class="wrap">
     <span>© 2026 Praveen Kumar T</span>
     <span>Views are my own.</span>
   </div>
 </footer>
-
-<script>
-  if (window.GleanBridge) {
-    window.GleanBridge.postMessage({
-      actionId: 'export-pdf',
-      type: 'glean-add-menu',
-      metadata: { label: 'Export as PDF', icon: 'export' }
-    });
-    window.GleanBridge.onMessage('action', function(data) {
-      if (data.actionId === 'export-pdf') window.print();
-    });
-  }
-</script>
-
-
-<footer data-glean-ai-provenance="visible" role="contentinfo">Co-authored with AI from Glean · gen:77b07c647f8042d19dbd6e18d6e71f29.4 · 2026-12-22T19:44:44Z</footer></body></html>
+</body>
+</html>

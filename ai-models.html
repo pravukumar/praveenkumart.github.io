@@ -1,650 +1,9 @@
 <!DOCTYPE html>
-<html lang="en"><head>
-<meta charset="UTF-8"><meta name="glean-text-binding" content="yjs"><script data-glean-runtime="text-binding">
-(() => {
-  const runtimeKey = Symbol.for("glean.text-binding.runtime");
-  const connectionKey = Symbol.for("glean.text-binding.connection");
-  if (window.GleanText || window[runtimeKey]) return;
-
-  // Same page-level decision as the host: the Yjs editor owns the whole page only when
-  // collaborative text editing is on and bind-text wrote its marker.
-  if (
-    window.GleanBridge?.getParams?.().get("collab") !== "1" ||
-    !document.head?.querySelector('meta[name="glean-text-binding"][content="yjs"]')
-  )
-    return;
-
-  const collaboration = window.GleanBridge?.collaboration;
-  const state = { bound: false, connection: undefined };
-  window[runtimeKey] = state;
-
-  if (collaboration && typeof collaboration.connect === "function") {
-    let connection = collaboration[connectionKey];
-    if (!connection) {
-      const originalConnect = collaboration.connect;
-      connection = {
-        connected: false,
-        doc: undefined,
-        provider: undefined,
-        bridgedDocs: new WeakSet(),
-      };
-      collaboration.connect = function (doc, ...args) {
-        if (connection.connected) {
-          if (doc === connection.doc) return connection.provider;
-          if (!connection.bridgedDocs.has(doc)) {
-            const { Y } = collaboration;
-            const bridgeOrigin = Symbol("glean-text-doc-bridge");
-            const textDoc = connection.doc;
-            Y.applyUpdate(doc, Y.encodeStateAsUpdate(textDoc), bridgeOrigin);
-            Y.applyUpdate(textDoc, Y.encodeStateAsUpdate(doc), bridgeOrigin);
-            textDoc.on("update", (update, origin) => {
-              if (origin !== bridgeOrigin) {
-                Y.applyUpdate(doc, update, bridgeOrigin);
-              }
-            });
-            doc.on("update", (update, origin) => {
-              if (origin !== bridgeOrigin) {
-                Y.applyUpdate(textDoc, update, bridgeOrigin);
-              }
-            });
-            connection.bridgedDocs.add(doc);
-          }
-          return connection.provider;
-        }
-
-        const provider = Reflect.apply(originalConnect, this, [doc, ...args]);
-        connection.connected = true;
-        connection.doc = doc;
-        connection.provider = provider;
-        return provider;
-      };
-      Object.defineProperty(collaboration, connectionKey, {
-        value: connection,
-      });
-    }
-    state.connection = connection;
-  }
-
-  const start = () => {
-    if (state.bound) return;
-    state.bound = true;
-
-    const allFields = Array.from(
-      document.querySelectorAll("[data-glean-edit-id]"),
-    );
-
-    if (!collaboration || typeof collaboration.connect !== "function") return;
-
-    if (!state.connection?.connected) {
-      collaboration.connect(new collaboration.Y.Doc());
-    }
-
-    const { doc, provider } = state.connection;
-    if (!doc || !provider) return;
-
-    const { Y } = collaboration;
-    const text = doc.getMap("glean:text");
-    const textSource = doc.getMap("glean:textSource");
-    const localOrigin = Symbol("glean-text-input");
-    const seedOrigin = Symbol("glean-text-seed");
-    const editIdOf = (field) => field.getAttribute("data-glean-edit-id");
-    // The nearest non-empty data-glean-id, as comment anchors record it.
-    const stableHostIdOf = (field) => {
-      for (let node = field; node && node !== document.body; node = node.parentElement) {
-        const id = node.getAttribute("data-glean-id");
-        if (id) return id;
-      }
-      return undefined;
-    };
-    const boundIds = new Set();
-    const fields = allFields.filter((field) => {
-      const id = editIdOf(field);
-      if (
-        !id ||
-        boundIds.has(id) ||
-        field.closest(
-          "a, button, input, select, textarea, [data-skip-annotation]",
-        )
-      )
-        return false;
-      boundIds.add(id);
-      return true;
-    });
-    const leafFields = new Set(
-      fields.filter((field) => !field.querySelector("*")),
-    );
-    const isLeaf = (field) => leafFields.has(field);
-    let undoManager;
-
-    window.GleanText = { doc, provider };
-
-    const observedTexts = new WeakMap();
-    const safeBlockHtml = (html) => {
-      const template = document.createElement("template");
-      template.innerHTML = html;
-      const allowed = new Set(
-        "b strong i em u s mark small sub sup code span a br abbr cite q time kbd var del ins".split(
-          " ",
-        ),
-      );
-      for (const element of template.content.querySelectorAll("*")) {
-        if (!allowed.has(element.tagName.toLowerCase())) return undefined;
-        for (const attribute of [...element.attributes]) {
-          const name = attribute.name.toLowerCase();
-          if (name.startsWith("on")) return undefined;
-          if (name === "href" || name === "src") {
-            const value = attribute.value.trim();
-            if (value.startsWith("#")) continue;
-            try {
-              const protocol = new URL(value, document.baseURI).protocol;
-              if (!["http:", "https:", "mailto:"].includes(protocol))
-                return undefined;
-            } catch {
-              return undefined;
-            }
-          }
-        }
-      }
-      return template.innerHTML;
-    };
-    const sourceDefaults = new Map();
-    for (const field of fields) {
-      const id = editIdOf(field);
-      const value = isLeaf(field)
-        ? (field.textContent ?? "")
-        : safeBlockHtml(field.innerHTML);
-      if (value !== undefined) sourceDefaults.set(id, value);
-    }
-    const textOffset = (field, node, offset) => {
-      if (node !== field && !field.contains(node)) return undefined;
-      const range = document.createRange();
-      range.selectNodeContents(field);
-      range.setEnd(node, offset);
-      return range.toString().length;
-    };
-    const transformOffset = (offset, delta) => {
-      let oldPosition = 0;
-      let transformed = offset;
-      for (const operation of delta) {
-        if (typeof operation.retain === "number")
-          oldPosition += operation.retain;
-        if (typeof operation.insert === "string" && oldPosition <= offset) {
-          transformed += operation.insert.length;
-        }
-        if (typeof operation.delete === "number") {
-          if (oldPosition < offset) {
-            const removedBeforeOffset = Math.min(
-              operation.delete,
-              offset - oldPosition,
-            );
-            transformed -= removedBeforeOffset;
-          }
-          oldPosition += operation.delete;
-        }
-      }
-      return Math.max(0, transformed);
-    };
-    const isStaleField = (id) =>
-      sourceDefaults.has(id) &&
-      textSource.has(id) &&
-      textSource.get(id) !== sourceDefaults.get(id);
-    // A map key keeps one value, so editors that each create their own Y.Text
-    // for a field's first edit lose all but one container and the text typed
-    // into the rest. The seed is written under a client ID derived from the
-    // field, its default and the entry it replaces, so every editor writes the
-    // same Yjs items, which merge, and their edits land in one shared Y.Text.
-    // IDs in [2^52, 2^53) stay clear of random 32-bit client IDs.
-    const seedClientId = (key) => {
-      let h1 = 0xdeadbeef;
-      let h2 = 0x41c6ce57;
-      for (let i = 0; i < key.length; i++) {
-        const code = key.charCodeAt(i);
-        h1 = Math.imul(h1 ^ code, 2654435761);
-        h2 = Math.imul(h2 ^ code, 1597334677);
-      }
-      h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507);
-      h1 ^= Math.imul(h2 ^ (h2 >>> 13), 3266489909);
-      h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507);
-      h2 ^= Math.imul(h1 ^ (h1 >>> 13), 3266489909);
-      return ((h2 & 0xfffff) + 0x100000) * 2 ** 32 + (h1 >>> 0);
-    };
-    const seedField = (field, id, sourceDefault) => {
-      const replaced = [text, textSource].map((map) => {
-        const last = map._map.get(id)?.lastId;
-        return last ? [last.client, last.clock] : null;
-      });
-      const seed = new Y.Doc();
-      try {
-        seed.clientID = seedClientId(
-          JSON.stringify([id, isLeaf(field), sourceDefault, ...replaced]),
-        );
-        Y.applyUpdate(seed, Y.encodeStateAsUpdate(doc));
-        // The value and its source stamp travel as one update: a peer that saw
-        // the value without the stamp would still treat a stale field as stale
-        // and reseed over this one.
-        seed.transact(() => {
-          seed
-            .getMap("glean:text")
-            .set(id, isLeaf(field) ? new Y.Text(sourceDefault) : sourceDefault);
-          seed.getMap("glean:textSource").set(id, sourceDefault);
-        });
-        // Outside localOrigin so Undo reverts to the HTML baseline.
-        Y.applyUpdate(
-          doc,
-          Y.encodeStateAsUpdate(seed, Y.encodeStateVector(doc)),
-          seedOrigin,
-        );
-      } finally {
-        seed.destroy();
-      }
-    };
-    const renderField = (field) => {
-      const id = editIdOf(field);
-      const value = text.get(id);
-      if (value === undefined) return;
-      // A changed HTML default is not applied until an editor edits the field, so
-      // viewers keep the new default instead of the outdated stored text.
-      if (isStaleField(id)) return;
-      if (
-        isLeaf(field) &&
-        value instanceof Y.Text &&
-        field.textContent !== value.toString()
-      ) {
-        field.textContent = value.toString();
-      } else if (!isLeaf(field) && typeof value === "string") {
-        const safe = safeBlockHtml(value);
-        if (safe !== undefined && field.innerHTML !== safe)
-          field.innerHTML = safe;
-      }
-    };
-    const render = (onlyField, force = false) => {
-      for (const field of fields) {
-        if (onlyField && field !== onlyField) continue;
-        if (!force && field === document.activeElement) continue;
-        renderField(field);
-      }
-    };
-    const observeLeafText = (field) => {
-      const value = text.get(editIdOf(field));
-      const observed = observedTexts.get(field);
-      if (
-        !isLeaf(field) ||
-        !(value instanceof Y.Text) ||
-        observed?.value === value
-      )
-        return;
-      if (observed) observed.value.unobserve(observed.listener);
-      const listener = (event) => {
-        const id = editIdOf(field);
-        if (text.get(id) !== value || isStaleField(id)) return;
-        if (event.transaction.origin === localOrigin) return;
-        const next = value.toString();
-        if (field !== document.activeElement) {
-          field.textContent = next;
-          return;
-        }
-        const selection = document.getSelection();
-        const anchor =
-          selection?.anchorNode &&
-          textOffset(field, selection.anchorNode, selection.anchorOffset);
-        const focus =
-          selection?.focusNode &&
-          textOffset(field, selection.focusNode, selection.focusOffset);
-        if (anchor === undefined || focus === undefined) {
-          field.textContent = next;
-          return;
-        }
-        const anchorOffset = Math.min(
-          next.length,
-          transformOffset(anchor, event.delta),
-        );
-        const focusOffset = Math.min(
-          next.length,
-          transformOffset(focus, event.delta),
-        );
-        field.textContent = next;
-        const textNode =
-          field.firstChild ?? field.appendChild(document.createTextNode(""));
-        selection.setBaseAndExtent(
-          textNode,
-          anchorOffset,
-          textNode,
-          focusOffset,
-        );
-      };
-      observedTexts.set(field, { listener, value });
-      value.observe(listener);
-    };
-
-    const hasEditRole = () =>
-      provider.synced &&
-      ["owner", "editor"].includes(provider.connectionContext?.role) &&
-      provider.connectionContext?.canEdit === true;
-
-    const canEdit = () =>
-      hasEditRole() &&
-      document.documentElement.getAttribute(
-        "data-glean-html-annotation-mode",
-      ) === "true" &&
-      document.documentElement.getAttribute("data-glean-html-edit-tool") ===
-        "true";
-
-    const updateAccess = () => {
-      const editable = canEdit();
-      fields.forEach((field) => {
-        const id = editIdOf(field);
-        if (editable && sourceDefaults.has(id)) {
-          field.setAttribute("contenteditable", "plaintext-only");
-        } else {
-          if (field === document.activeElement && field instanceof HTMLElement)
-            field.blur();
-          field.removeAttribute("contenteditable");
-        }
-      });
-      presence?.schedule();
-    };
-
-    // Other editors' carets. The local selection is published to Yjs awareness
-    // as relative positions in the field's Y.Text, so it stays put under their
-    // edits, and is drawn into a fixed overlay while this user is in Edit mode.
-    const presence = (() => {
-      const awareness = provider.awareness;
-      if (!awareness) return;
-      const cursorKey = "glean:textCursor";
-      const fieldById = new Map(fields.map((field) => [editIdOf(field), field]));
-      let layer;
-      let frame;
-
-      const publish = () => {
-        const field = document.activeElement;
-        const selection = document.getSelection();
-        const context = provider.connectionContext;
-        let cursor = null;
-        if (canEdit() && context && isLeaf(field) && selection?.anchorNode) {
-          const value = text.get(editIdOf(field));
-          const anchor = textOffset(field, selection.anchorNode, selection.anchorOffset);
-          const head = textOffset(field, selection.focusNode, selection.focusOffset);
-          if (
-            value instanceof Y.Text &&
-            anchor !== undefined &&
-            head !== undefined &&
-            field.textContent === value.toString()
-          ) {
-            const at = (index) =>
-              Y.relativePositionToJSON(
-                Y.createRelativePositionFromTypeIndex(value, index),
-              );
-            cursor = {
-              id: editIdOf(field),
-              anchor: at(anchor),
-              head: at(head),
-              name: context.userName,
-              color: context.userColor,
-              // Lets the host's presence avatars scroll to this caret, revealing its stable host first when a
-              // viewer's page hides or has not rendered the field.
-              userId: context.userId,
-              hostId: stableHostIdOf(field),
-            };
-          }
-        }
-        const current = awareness.getLocalState()?.[cursorKey] ?? null;
-        if (JSON.stringify(current) !== JSON.stringify(cursor))
-          awareness.setLocalStateField(cursorKey, cursor);
-      };
-
-      // Leaf fields hold only text nodes, so a text index maps straight to one.
-      const pointAt = (field, index) => {
-        for (const node of field.childNodes) {
-          if (node.nodeType !== Node.TEXT_NODE) continue;
-          if (index <= node.length) return [node, index];
-          index -= node.length;
-        }
-        return [field, field.childNodes.length];
-      };
-      const indexOf = (value, position) => {
-        const absolute = Y.createAbsolutePositionFromRelativePosition(
-          Y.createRelativePositionFromJSON(position),
-          doc,
-        );
-        return absolute?.type === value ? absolute.index : undefined;
-      };
-      const ensureLayer = () => {
-        if (layer) return layer;
-        const host = document.createElement("div");
-        host.setAttribute("data-skip-annotation", "");
-        host.setAttribute("aria-hidden", "true");
-        host.style.cssText =
-          "all:initial;position:fixed;inset:0;pointer-events:none;z-index:2147483647";
-        const shadow = host.attachShadow({ mode: "open" });
-        shadow.innerHTML = `<style>
-          div { position: absolute; }
-          .selection { opacity: .2; }
-          .caret { width: 2px; }
-          .label { position: absolute; bottom: 100%; left: -1px; padding: 1px 4px;
-            border-radius: 3px; color: #fff; font: 11px/14px system-ui, sans-serif;
-            white-space: nowrap; }
-        </style>`;
-        layer = document.createElement("div");
-        layer.style.cssText = "position:absolute;inset:0";
-        shadow.append(layer);
-        document.body.append(host);
-        return layer;
-      };
-      const render = () => {
-        layer?.replaceChildren();
-        if (!canEdit()) return;
-        for (const [clientId, state] of awareness.getStates()) {
-          const cursor = state?.[cursorKey];
-          if (clientId === awareness.clientID || !cursor) continue;
-          try {
-            const field = fieldById.get(cursor.id);
-            const value = field && text.get(cursor.id);
-            if (!isLeaf(field) || !(value instanceof Y.Text)) continue;
-            const anchor = indexOf(value, cursor.anchor);
-            const head = indexOf(value, cursor.head);
-            if (anchor === undefined || head === undefined) continue;
-            // Carets inside scrolled or clipped containers stay inside them.
-            const clip = { left: 0, top: 0, right: innerWidth, bottom: innerHeight };
-            for (let element = field.parentElement; element; element = element.parentElement) {
-              if (getComputedStyle(element).overflow === "visible") continue;
-              const rect = element.getBoundingClientRect();
-              clip.left = Math.max(clip.left, rect.left);
-              clip.top = Math.max(clip.top, rect.top);
-              clip.right = Math.min(clip.right, rect.right);
-              clip.bottom = Math.min(clip.bottom, rect.bottom);
-            }
-            // Peer-controlled: only ever assigned through backgroundColor, which
-            // rejects anything but a color, so it cannot add declarations or URLs.
-            const color = (typeof cursor.color === "string" && cursor.color) || "#2563eb";
-            const draw = (rect, className) => {
-              const left = Math.max(rect.left, clip.left);
-              const top = Math.max(rect.top, clip.top);
-              const right = Math.min(rect.right, clip.right);
-              const bottom = Math.min(rect.bottom, clip.bottom);
-              if (right <= left || bottom <= top) return;
-              const box = document.createElement("div");
-              box.className = className;
-              box.style.cssText = `left:${left}px;top:${top}px;width:${right - left}px;height:${bottom - top}px`;
-              box.style.backgroundColor = color;
-              ensureLayer().append(box);
-              return box;
-            };
-            const range = document.createRange();
-            range.setStart(...pointAt(field, Math.min(anchor, head)));
-            range.setEnd(...pointAt(field, Math.max(anchor, head)));
-            for (const rect of range.getClientRects()) draw(rect, "selection");
-            range.setStart(...pointAt(field, head));
-            range.collapse(true);
-            // An empty field has no text rect; stand at its start edge instead.
-            const at = range.getClientRects()[0] ?? field.getBoundingClientRect();
-            const marker = draw(
-              { left: at.left, top: at.top, right: at.left + 2, bottom: at.bottom },
-              "caret",
-            );
-            if (!marker) continue;
-            const label = document.createElement("span");
-            label.className = "label";
-            label.textContent = cursor.name || "Collaborator";
-            label.style.backgroundColor = color;
-            marker.append(label);
-          } catch {
-            // A peer's cursor may be malformed or refer to text that no longer exists.
-          }
-        }
-      };
-      const schedule = () => {
-        frame ??= requestAnimationFrame(() => {
-          frame = undefined;
-          publish();
-          render();
-        });
-      };
-      awareness.on("change", schedule);
-      for (const type of ["selectionchange", "focusin", "focusout", "scroll"])
-        document.addEventListener(type, schedule, true);
-      window.addEventListener("resize", schedule);
-      return { schedule };
-    })();
-
-    fields.forEach((field) => {
-      field.addEventListener("input", () => {
-        if (!canEdit()) return;
-        const id = editIdOf(field);
-        const next = isLeaf(field)
-          ? (field.textContent ?? "")
-          : safeBlockHtml(field.innerHTML);
-        if (next === undefined) {
-          render();
-          return;
-        }
-        const sourceDefault = sourceDefaults.get(id);
-        let current = text.get(id);
-        if (current === undefined || isStaleField(id)) {
-          if (next === sourceDefault) return;
-          if (sourceDefault !== undefined) {
-            seedField(field, id, sourceDefault);
-            current = text.get(id);
-          }
-        } else if (!textSource.has(id) && sourceDefault !== undefined) {
-          doc.transact(() => {
-            textSource.set(id, sourceDefault);
-          }, seedOrigin);
-        }
-        doc.transact(() => {
-          if (current === undefined) {
-            text.set(id, isLeaf(field) ? new Y.Text(next) : next);
-            return;
-          }
-          if (!isLeaf(field)) {
-            text.set(id, next);
-            return;
-          }
-          if (!(current instanceof Y.Text)) return;
-
-          const previous = current.toString();
-          let prefix = 0;
-          while (
-            prefix < previous.length &&
-            prefix < next.length &&
-            previous[prefix] === next[prefix]
-          ) {
-            prefix += 1;
-          }
-
-          let suffix = 0;
-          while (
-            suffix < previous.length - prefix &&
-            suffix < next.length - prefix &&
-            previous[previous.length - 1 - suffix] ===
-              next[next.length - 1 - suffix]
-          ) {
-            suffix += 1;
-          }
-
-          const removed = previous.length - prefix - suffix;
-          const inserted = next.slice(prefix, next.length - suffix);
-          if (removed > 0) current.delete(prefix, removed);
-          if (inserted.length > 0) current.insert(prefix, inserted);
-        }, localOrigin);
-      });
-      field.addEventListener("keydown", (event) => {
-        if (canEdit() && undoManager && (event.metaKey || event.ctrlKey)) {
-          const key = event.key.toLowerCase();
-          if (key === "z") {
-            event.preventDefault();
-            if (event.shiftKey) undoManager.redo();
-            else undoManager.undo();
-            return;
-          }
-          if (key === "y") {
-            event.preventDefault();
-            undoManager.redo();
-            return;
-          }
-        }
-        if (event.key === "Enter") {
-          event.preventDefault();
-          field.blur();
-        }
-      });
-      field.addEventListener("blur", () => render(field, true));
-      field.addEventListener("paste", (event) => {
-        if (!canEdit()) return;
-        event.preventDefault();
-        const value = event.clipboardData?.getData("text/plain") ?? "";
-        document.execCommand("insertText", false, value);
-      });
-    });
-
-    fields.forEach(observeLeafText);
-    text.observeDeep((_events, transaction) => {
-      fields.forEach(observeLeafText);
-      if (
-        transaction.origin !== localOrigin &&
-        transaction.origin !== seedOrigin
-      ) {
-        render(undefined, transaction.origin === undoManager);
-      }
-      presence?.schedule();
-    });
-    // Untouched fields render from HTML defaults and are seeded lazily on edit,
-    // so viewing an artifact never writes to Yjs or triggers a version bump.
-    const initialize = () => {
-      if (!provider.synced) return;
-      undoManager ??= new Y.UndoManager(text, {
-        trackedOrigins: new Set([localOrigin]),
-      });
-      render();
-    };
-    provider.on("sync", (synced) => {
-      if (synced) initialize();
-      updateAccess();
-    });
-    provider.on("connection-context", () => {
-      initialize();
-      updateAccess();
-    });
-
-    if (provider.synced) initialize();
-    updateAccess();
-    new MutationObserver(updateAccess).observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: [
-        "data-glean-html-annotation-mode",
-        "data-glean-html-edit-tool",
-      ],
-    });
-  };
-
-  if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", start, { once: true });
-  } else {
-    start();
-  }
-})();
-</script>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<meta name="glean-artifact-type" content="web_design">
+
 <meta name="description" content="A plain-language look at how transformer AI models work, and how the current Claude, ChatGPT and Gemini models compare.">
 <title>How AI Models Actually Work, and How Claude, ChatGPT and Gemini Compare · Praveen Kumar T</title>
 <style>
@@ -859,12 +218,12 @@ footer .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; g
 .next-read a:hover h3 { color: var(--artifact-primary-brand); }
 @media print { .toc, .crumb, .next-read { display: none !important; } .table-wrap { overflow: visible !important; } .table-wrap table { min-width: 0; } }
 </style>
-<meta name="glean-provenance" content="{&quot;generation_id&quot;:&quot;a6a3d6afbcae41f4bc57abe9d43d5a15.1&quot;,&quot;generated_at&quot;:&quot;2026-12-22T19:23:45Z&quot;,&quot;model&quot;:&quot;Glean Assistant 577.68&quot;}"></head>
+</head>
 <body>
-<header class="topbar" data-glean-id="site-header">
+<header class="topbar">
   <div class="wrap">
     <a class="wordmark" href="index.html">Praveen Kumar T<span>.</span></a>
-    <nav class="nav" aria-label="Main" data-glean-edit-id="t-2255ae4d">
+    <nav class="nav" aria-label="Main">
       <a href="index.html#writing">Writing</a>
       <a href="index.html#about">About</a>
       <a href="index.html#contact" class="hide-sm">Contact</a>
@@ -872,85 +231,85 @@ footer .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; g
   </div>
 </header>
 <main id="top">
-  <section class="article-page" data-glean-id="section-article">
+  <section class="article-page">
     <div class="wrap">
       <article class="article-shell wide">
-        <p class="crumb" data-glean-id="crumb" data-glean-edit-id="t-ce1cd563"><a href="index.html#writing">← All writing</a></p>
+        <p class="crumb"><a href="index.html#writing">← All writing</a></p>
         <header class="article-head">
-          <p class="section-label rise" data-glean-id="article-label" data-glean-edit-id="t-f871af2e">Artificial intelligence</p>
-          <h1 class="rise d1" data-glean-id="article-title" style="font-size: clamp(2.1rem, 4.8vw, 3.4rem); line-height: 1.06; letter-spacing: -0.03em; margin: 0 0 20px; font-weight: 700;" data-glean-edit-id="t-8d929c05">How AI Models Actually Work, and How Claude, ChatGPT and Gemini Compare</h1>
-          <p class="standfirst rise d2" data-glean-id="article-standfirst" data-glean-edit-id="t-90a0ce17">A plain-language look at the transformer, and a practical guide to the models you can pick today.</p>
-          <div class="byline rise d3" data-glean-id="article-byline" data-glean-edit-id="t-59e08c63"><strong>Praveen Kumar T</strong><span>December 2026</span><span>11 min read</span></div>
+          <p class="section-label rise">Artificial intelligence</p>
+          <h1 class="rise d1" style="font-size: clamp(2.1rem, 4.8vw, 3.4rem); line-height: 1.06; letter-spacing: -0.03em; margin: 0 0 20px; font-weight: 700;">How AI Models Actually Work, and How Claude, ChatGPT and Gemini Compare</h1>
+          <p class="standfirst rise d2">A plain-language look at the transformer, and a practical guide to the models you can pick today.</p>
+          <div class="byline rise d3"><strong>Praveen Kumar T</strong><span>December 2026</span><span>11 min read</span></div>
         </header>
-        <nav class="toc" aria-label="In this article" data-glean-id="article-toc"><p data-glean-edit-id="t-b6ff44e1">In this article</p><ol>
-<li data-glean-edit-id="t-9bc1ce8c"><a href="#h2-part-1-what-a-transformer-is-without-the">Part 1: What a transformer is, without the math</a></li>
-<li data-glean-edit-id="t-e71da35b"><a href="#h2-part-2-claude-vs-chatgpt-vs-gemini">Part 2: Claude vs ChatGPT vs Gemini</a></li>
-<li data-glean-edit-id="t-d80a679f"><a href="#h2-how-i-d-actually-choose">How I'd actually choose</a></li>
-<li data-glean-edit-id="t-506ea9f9"><a href="#h2-the-part-that-won-t-change">The part that won't change</a></li>
+        <nav class="toc" aria-label="In this article"><p>In this article</p><ol>
+<li><a href="#h2-part-1-what-a-transformer-is-without-the">Part 1: What a transformer is, without the math</a></li>
+<li><a href="#h2-part-2-claude-vs-chatgpt-vs-gemini">Part 2: Claude vs ChatGPT vs Gemini</a></li>
+<li><a href="#h2-how-i-d-actually-choose">How I&#x27;d actually choose</a></li>
+<li><a href="#h2-the-part-that-won-t-change">The part that won&#x27;t change</a></li>
         </ol></nav>
-        <div class="article-body" data-glean-id="article-body">
-<p class="art-lede" data-glean-id="art-p-01" data-glean-edit-id="t-bc3e810b">I spend most of my working life thinking about infrastructure: compute, storage, networks, and how to keep them running. So when AI tools started showing up in every conversation, I did what infrastructure people tend to do. I wanted to know what was going on under the hood before I trusted it.</p>
-<p data-glean-id="art-p-02" data-glean-edit-id="t-5b4cea53">This post is what I wish someone had handed me at the start. First, a plain-language look at the transformer, the design almost every modern AI chatbot is built on. Then a practical comparison of the models you can actually pick today in Claude, ChatGPT and Gemini, because the names alone are confusing.</p>
-<h2 class="art-h2" id="h2-part-1-what-a-transformer-is-without-the" data-glean-id="h2-part-1-what-a-transformer-is-without-the" data-glean-edit-id="t-e1718947">Part 1: What a transformer is, without the math</h2>
-<p data-glean-id="art-p-03" data-glean-edit-id="t-8910c5ed">The transformer came out of a 2017 research paper from Google called "Attention Is All You Need." Nearly every major chatbot since then, including the ones in this post, builds on that idea. The details have changed a lot. The core hasn't.</p>
-<p data-glean-id="art-p-04" data-glean-edit-id="t-abe478b5">At its heart, a large language model does one thing: given some text, it predicts what comes next. One small piece at a time. Everything else, from writing code to summarizing a contract, comes out of doing that one thing extremely well.</p>
-<p data-glean-id="art-p-05" data-glean-edit-id="t-913fe736">Here's roughly how a single response gets made.</p>
-<h3 class="art-h" data-glean-id="h3-1-text-becomes-tokens" data-glean-edit-id="t-33b1de07">1. Text becomes tokens</h3>
-<p data-glean-id="art-p-06" data-glean-edit-id="t-b280e686">The model doesn't read words the way we do. It breaks text into tokens, which are chunks of a word, a whole short word, or punctuation. "Modernization" might become two or three tokens. This is also why AI pricing and limits are quoted in tokens rather than words.</p>
-<h3 class="art-h" data-glean-id="h3-2-tokens-become-numbers-with-meaning" data-glean-edit-id="t-02dd11a6">2. Tokens become numbers with meaning</h3>
-<p data-glean-id="art-p-07" data-glean-edit-id="t-e54b61eb">Each token is turned into a long list of numbers called an embedding. You can think of it as coordinates on a huge map of meaning. Words used in similar ways end up near each other, so "server" sits closer to "host" than to "banana."</p>
-<p data-glean-id="art-p-08" data-glean-edit-id="t-20f5ee07">The model also adds information about position, because "the migration failed after the upgrade" and "the upgrade failed after the migration" use the same words and mean very different things.</p>
-<h3 class="art-h" data-glean-id="h3-3-attention-every-word-looks-at-every-ot" data-glean-edit-id="t-f3dbc926">3. Attention: every word looks at every other word</h3>
-<p data-glean-id="art-p-09" data-glean-edit-id="t-16974fcd">This is the part that made transformers a breakthrough.</p>
-<p data-glean-id="art-p-10" data-glean-edit-id="t-d985f553">For each token, the model asks: which other tokens in this text matter for understanding me? In the sentence "The team moved the database to the new cluster because it was running out of capacity," attention is how the model works out that "it" most likely refers to the old setup, not the team.</p>
-<p data-glean-id="art-p-11" data-glean-edit-id="t-08d42199">Mechanically, each token produces three things: a query (what am I looking for?), a key (what do I contain?) and a value (what do I pass along if I'm relevant?). Each token's query is compared against every other token's key, and the best matches pull in more of that token's value.</p>
-<p data-glean-id="art-p-12" data-glean-edit-id="t-97ca543d">The model doesn't do this once. It runs many attention "heads" side by side, each free to pick up a different kind of relationship. One might track grammar, another who did what, another topic.</p>
-<p data-glean-id="art-p-13" data-glean-edit-id="t-6ba32fae">If you come from infrastructure, here's a comparison that helped me. Older language models read text in order, one word after another, like a single-threaded process. Attention lets every token look at every other token at the same time. That is massively parallel work, and it's exactly what GPUs are good at. It's a big part of why AI and data center design are now so closely linked.</p>
-<h3 class="art-h" data-glean-id="h3-4-stack-it-many-times" data-glean-edit-id="t-3c7f36a8">4. Stack it, many times</h3>
-<p data-glean-id="art-p-14" data-glean-edit-id="t-e53a3cdf">One attention step plus a small processing step makes a layer. Large models stack dozens of these layers, sometimes many more. Early layers pick up simple patterns. Later layers build much more abstract ones, like intent, tone, or whether a piece of code will actually compile.</p>
-<h3 class="art-h" data-glean-id="h3-5-predict-the-next-token-then-repeat" data-glean-edit-id="t-5325ae33">5. Predict the next token, then repeat</h3>
-<p data-glean-id="art-p-15" data-glean-edit-id="t-8ea9d7c1">At the end, the model produces a probability for every possible next token and picks one. That token gets added to the text, and the whole process runs again for the next one. A long answer is thousands of these small predictions in a row.</p>
-<p data-glean-id="art-p-16" data-glean-edit-id="t-7beb3c7b">That loop also explains a few things you've probably noticed. Answers appear word by word because they really are generated that way. And a model can sound confident while being wrong, because it's producing the most likely continuation, not checking a database of facts.</p>
-<h3 class="art-h" data-glean-id="h3-how-a-model-learns-all-this" data-glean-edit-id="t-3470fdd1">How a model learns all this</h3>
-<p data-glean-id="art-p-17" data-glean-edit-id="t-141ebc0b">Training happens in broad stages.</p>
-<p data-glean-id="art-p-18" data-glean-edit-id="t-9dfc7a47">First comes pretraining. The model reads an enormous amount of text and keeps predicting the next token, adjusting billions of internal settings, called parameters, every time it guesses wrong. This is where it picks up language, facts and patterns, and it's the expensive part that needs huge GPU clusters.</p>
-<p data-glean-id="art-p-19" data-glean-edit-id="t-2a9a415b">Then comes fine-tuning. A pretrained model is good at continuing text but isn't a helpful assistant yet. Companies train it further on examples of good conversations, and use feedback from people and automated checks to reward answers that are helpful, accurate and safe. This stage is a big reason Claude, ChatGPT and Gemini feel different from each other even though the core design is similar.</p>
-<h3 class="art-h" data-glean-id="h3-two-ideas-behind-today-s-models" data-glean-edit-id="t-f2e1e5db">Two ideas behind today's models</h3>
-<p data-glean-id="art-p-20" data-glean-edit-id="t-912bc18f">A couple of newer ideas show up in almost every product page now, so it's worth knowing them.</p>
-<p data-glean-id="art-p-21" data-glean-edit-id="t-f08ecfc4">The first is the context window: how much text the model can consider at once, measured in tokens. Not long ago, this was a major difference between vendors. Today, the current models from all three companies handle about a million tokens. That's roughly several long books' worth of text in one go.</p>
-<p data-glean-id="art-p-22" data-glean-edit-id="t-49dbbe28">The second is thinking, also called reasoning. Modern models can spend extra tokens working through a problem before they give you a final answer, a bit like showing their work on scratch paper. More thinking usually means better answers on hard problems, but slower and more expensive ones. All three companies now let you choose how much effort the model spends.</p>
-<h2 class="art-h2" id="h2-part-2-claude-vs-chatgpt-vs-gemini" data-glean-id="h2-part-2-claude-vs-chatgpt-vs-gemini" data-glean-edit-id="t-728efd59">Part 2: Claude vs ChatGPT vs Gemini</h2>
-<p data-glean-id="art-p-23" data-glean-edit-id="t-a5825c9d">Here's the first thing to know: each company doesn't have one model. It has a family, arranged in tiers, from big and slow to small and fast. Comparing "Claude vs ChatGPT" without saying which model you mean is a bit like comparing two car brands without saying which car.</p>
-<p data-glean-id="art-p-24" data-glean-edit-id="t-38a0313e">The second thing: this changes fast. Every model below was released or updated within the last few months. Treat this as a snapshot as of December 23, 2026.</p>
-<h3 class="art-h" data-glean-id="h3-the-current-lineups-tier-by-tier" data-glean-edit-id="t-07bd0dad">The current lineups, tier by tier</h3>
-<p data-glean-id="art-p-25" data-glean-edit-id="t-cbabe903">This lines up roughly comparable tiers. It's an approximation, since each company draws its tiers a little differently. Prices are what developers pay per million tokens through each company's API (input / output), not what you pay for the chat app.</p>
-<div class="table-wrap" data-glean-id="table-tier-claude-anthropic"><table><thead><tr><th scope="col" data-glean-edit-id="t-bec892e3">Tier</th><th scope="col" data-glean-edit-id="t-73c08192">Claude (Anthropic)</th><th scope="col" data-glean-edit-id="t-c4f4e1b3">ChatGPT (OpenAI)</th><th scope="col" data-glean-edit-id="t-fd98760a">Gemini (Google)</th></tr></thead><tbody><tr data-glean-id="table-tier-claude-anthropic-most-capable"><th scope="row" data-glean-edit-id="t-1e80d3e4">Most capable</th><td data-glean-edit-id="t-9e8972ed">Claude Fable 5.2, $8 / $40</td><td data-glean-edit-id="t-59556979">GPT-6.3 Astra, $8 / $40</td><td data-glean-edit-id="t-94a3bed5">Gemini 4 Carbon, $4 / $20</td></tr><tr data-glean-id="table-tier-claude-anthropic-strong-everyday-heavy-lifting"><th scope="row" data-glean-edit-id="t-b32f6470">Strong, everyday heavy lifting</th><td data-glean-edit-id="t-d4b727d4">Claude Opus 5.6, $4 / $20</td><td data-glean-edit-id="t-342ffea9">GPT-6.2 Sol, $2 / $10</td><td data-glean-edit-id="t-95dc88fa">Gemini 4 Neon, $3 / $15</td></tr><tr data-glean-id="table-tier-claude-anthropic-balanced-speed-and-cost"><th scope="row" data-glean-edit-id="t-86d1f3e3">Balanced speed and cost</th><td data-glean-edit-id="t-273cea9e">Claude Sonnet 5.6, $2 / $10</td><td data-glean-edit-id="t-f5f8d24e">GPT-6.1 Terra, $1 / $5</td><td data-glean-edit-id="t-6556e0e8">Gemini Helium, $1.50 / $7.50</td></tr><tr data-glean-id="table-tier-claude-anthropic-fastest-and-cheapest"><th scope="row" data-glean-edit-id="t-c13e0b7b">Fastest and cheapest</th><td data-glean-edit-id="t-bf871b89">Claude Haiku 5.5, from $0.10 / $0.50</td><td data-glean-edit-id="t-2524758b">GPT-6 Luna, $0.10 / $0.50</td><td data-glean-edit-id="t-fec6935c">Gemini 3.5 Flash-Lite, $0.30 / $2.50</td></tr></tbody></table></div>
-<p data-glean-id="art-p-26" data-glean-edit-id="t-1a57634d">A few notes behind that table:</p>
-<ul class="art-list" data-glean-id="list-claude-anthropic-s-tiers-are"><li data-glean-edit-id="t-bb6c77c1"><strong>Claude:</strong> Anthropic's tiers are Haiku, Sonnet, Opus and Mythos, from smallest to largest. Fable is the publicly available version of the Mythos-class model, with extra safeguards in high-risk areas such as cybersecurity and biology. Mythos itself is limited to verified organizations. Anthropic recommends starting with Opus 5.6 for most work and moving up to Fable 5.2 for the most demanding reasoning and long-running agent tasks. (<a href="https://platform.claude.com/docs/en/models/overview" target="_blank" rel="noopener">Anthropic models overview</a>, <a href="https://en.wikipedia.org/wiki/Claude_(AI)" target="_blank" rel="noopener">Wikipedia</a>)</li><li data-glean-edit-id="t-0cab99bc"><strong>ChatGPT:</strong> GPT-6.3 Astra, released December 11, is OpenAI's flagship and the first Astra that takes audio and video directly as input. GPT-6.2 Sol is the main model in ChatGPT's Chat tab on paid plans. (<a href="https://toloka.ai/blog/gpt-models-explained/" target="_blank" rel="noopener">Toloka GPT guide</a>, <a href="https://mungomash.com/ai/models/" target="_blank" rel="noopener">model tracker</a>)</li><li data-glean-edit-id="t-14b5dbb6"><strong>Gemini:</strong> Google dropped the old "Pro" and "Flash" names for its Gemini 4 models. Carbon is its strongest. Helium replaced Hydrogen as the default model in the Gemini app on December 18, at the same price. Gemini 3.8 Flash, at $0.75 / $3.75 until December 31, is also a strong budget option, though Google's pricing page shows that rate doubling on January 1, 2027. (<a href="https://platform.teamai.com/blog/large-language-models-llms/gemini-models-explained-the-complete-2026-guide/" target="_blank" rel="noopener">TeamAI Gemini guide</a>, <a href="https://felloai.com/gemini-pricing/" target="_blank" rel="noopener">Gemini pricing</a>)</li></ul>
-<h3 class="art-h" data-glean-id="h3-what-you-get-in-the-chat-apps" data-glean-edit-id="t-5cbd990b">What you get in the chat apps</h3>
-<p data-glean-id="art-p-27" data-glean-edit-id="t-31ea3250">Most people won't touch an API. They'll open the app. Here's what each plan gives you right now.</p>
-<div class="table-wrap" data-glean-id="table-plan-level-claude"><table><thead><tr><th scope="col" data-glean-edit-id="t-f6ba62d3">Plan level</th><th scope="col" data-glean-edit-id="t-649b0b0a">Claude</th><th scope="col" data-glean-edit-id="t-4d8b8eca">ChatGPT</th><th scope="col" data-glean-edit-id="t-3760f610">Gemini</th></tr></thead><tbody><tr data-glean-id="table-plan-level-claude-free"><th scope="row" data-glean-edit-id="t-8386e43b">Free</th><td data-glean-edit-id="t-244ccef2">Sonnet 5.6 is the default</td><td data-glean-edit-id="t-e7449e97">GPT-6 Luna</td><td data-glean-edit-id="t-e0284310">Auto picks Helium or a lightweight model for each prompt</td></tr><tr data-glean-id="table-plan-level-claude-standard-paid-plan"><th scope="row" data-glean-edit-id="t-61f05c8a">Standard paid plan</th><td data-glean-edit-id="t-2b969da3">Opus 5.6 on Pro and higher plans</td><td data-glean-edit-id="t-d2e99893">GPT-6.2 Sol in Chat, with GPT-6.3 Astra in Work and Codex on Plus</td><td data-glean-edit-id="t-172a4739">Gemini 4 Neon on Google AI Pro ($19.99 a month in the US)</td></tr><tr data-glean-id="table-plan-level-claude-top-model-in-the-app"><th scope="row" data-glean-edit-id="t-3615aedf">Top model in the app</th><td data-glean-edit-id="t-aa17bdbe">Opus 5.6 is Anthropic's recommended daily driver on paid plans</td><td data-glean-edit-id="t-70bb65c5">GPT-6.3 Astra in Work and Codex; Pro plans also get GPT-6 Pro</td><td data-glean-edit-id="t-15413c5c">Gemini 4 Carbon only on Google AI Ultra (from $99.99 a month)</td></tr></tbody></table></div>
-<p data-glean-id="art-p-28" data-glean-edit-id="t-6b8f1c0c">Sources: <a href="https://www.anthropic.com/claude/opus" target="_blank" rel="noopener">Anthropic Opus page</a>, <a href="https://www.techtimes.com/articles/332835/20261222/anthropic-launches-claude-opus-56-sonnet-56-enhanced-coding-capabilities.htm" target="_blank" rel="noopener">Tech Times</a>, <a href="https://whizi.io/resources/chatgpt-model-history/" target="_blank" rel="noopener">ChatGPT model history</a>, <a href="https://gemini.google/subscriptions/" target="_blank" rel="noopener">Google AI plans</a>, <a href="https://www.izzedo.chat/blog/gemini-4-carbon" target="_blank" rel="noopener">Gemini 4 Carbon guide</a>.</p>
-<h3 class="art-h" data-glean-id="h3-the-differences-that-actually-matter" data-glean-edit-id="t-ceedff77">The differences that actually matter</h3>
-<p data-glean-id="art-p-29" data-glean-edit-id="t-29de6588">On paper, these families look more alike than ever. All three have tiered models, million-token context windows, adjustable thinking, and image input. The differences are in where each one puts its effort.</p>
-<p data-glean-id="art-p-30" data-glean-edit-id="t-d6c16882"><strong>Claude is built around long, careful work.</strong> Anthropic pitches Opus 5.6 as the model for long-running coding and knowledge work across large codebases and sets of documents, with a big step up in vision for engineering, 3D and video. Even the free tier now gets Sonnet 5.6, which beat the previous Opus on Anthropic's own coding benchmark. If your work is large documents, long projects or code, Claude is designed for that. (<a href="https://www.anthropic.com/claude/opus" target="_blank" rel="noopener">Anthropic</a>, <a href="https://www.techtimes.com/articles/332835/20261222/anthropic-launches-claude-opus-56-sonnet-56-enhanced-coding-capabilities.htm" target="_blank" rel="noopener">Tech Times</a>)</p>
-<p data-glean-id="art-p-31" data-glean-edit-id="t-ec09e07b"><strong>ChatGPT is the broadest all-rounder, and the most multimedia.</strong> GPT-6.3 Astra takes audio and video directly, and a new Persistent mode lets it keep working on a single task for hours. ChatGPT also hides much of the model choice behind reasoning levels, from Instant to Extra High, and since December 14 it has been merging its Chat and Work tabs into one conversation. (<a href="https://toloka.ai/blog/gpt-models-explained/" target="_blank" rel="noopener">Toloka</a>, <a href="https://www.scriptbyai.com/timeline-of-chatgpt/" target="_blank" rel="noopener">ScriptByAI timeline</a>)</p>
-<p data-glean-id="art-p-32" data-glean-edit-id="t-b002ec92"><strong>Gemini wins on being everywhere you already work.</strong> Gemini reads text, images, video, audio and documents, and it lives inside Gmail, Docs, Sheets, Meet and Google Search. Its top model, Carbon, is designed to think longer and check its own work before answering. Google says it uses more tokens to "explore thoroughly, reason deeply, and run extended verification loops." That makes it thorough, but slower. (<a href="https://www.izzedo.chat/blog/gemini-4-carbon" target="_blank" rel="noopener">Gemini 4 Carbon guide</a>, <a href="https://gemini.google/subscriptions/" target="_blank" rel="noopener">Google AI plans</a>)</p>
-<h3 class="art-h" data-glean-id="h3-a-word-on-benchmarks" data-glean-edit-id="t-a788d34a">A word on benchmarks</h3>
-<p data-glean-id="art-p-33" data-glean-edit-id="t-89f68b1a">Every launch comes with a table showing the new model winning. OpenAI says GPT-6.3 Astra leads seven of nine benchmarks against Claude and Gemini models. Anthropic shows Sonnet 5.6 beating its previous Opus at coding. Google shows Carbon admitting when it doesn't know something far more often than Argon, the Gemini 4 model it's built on.</p>
-<p data-glean-id="art-p-34" data-glean-edit-id="t-2a27c702">They're not lying. But each company picks the tests, and the scores move every few weeks. I treat launch benchmarks as a hint about what a model is good at, not a ranking.</p>
-<h2 class="art-h2" id="h2-how-i-d-actually-choose" data-glean-id="h2-how-i-d-actually-choose" data-glean-edit-id="t-988a1811">How I'd actually choose</h2>
-<p data-glean-id="art-p-35" data-glean-edit-id="t-f161fe30">After all that, here's my honest, practical take.</p>
-<ul class="art-list" data-glean-id="list-just-starting-out-use-the-fre"><li data-glean-edit-id="t-29045260"><strong>Just starting out?</strong> Use the free tier of all three for a week on your real work. The free models today are better than the best paid models were not long ago.</li><li data-glean-edit-id="t-533ffb11"><strong>Pay for one, not three.</strong> Pick the one that fits where you already spend your day. If you live in Google Workspace, Gemini has a natural advantage. If you write a lot of long documents or code, try Claude. If you want one app that does a bit of everything, including voice and video, ChatGPT is hard to beat.</li><li data-glean-edit-id="t-a6e1489a"><strong>Match the tier to the task.</strong> You don't need the biggest model to summarize an email. The smaller tiers are faster and cost a fraction as much, which matters a lot once you're building something at scale.</li><li data-glean-edit-id="t-65774048"><strong>Test on your own work.</strong> A model that tops a leaderboard can still miss what matters for your documents, your code or your industry.</li><li data-glean-edit-id="t-e620e19d"><strong>Check for company-approved tools first.</strong> For anything work-related, use the AI tools and accounts your organization approves, and keep confidential information out of personal accounts.</li></ul>
-<h2 class="art-h2" id="h2-the-part-that-won-t-change" data-glean-id="h2-the-part-that-won-t-change" data-glean-edit-id="t-7992d9d4">The part that won't change</h2>
-<p data-glean-id="art-p-36" data-glean-edit-id="t-af9d1886">Model names will look different in three months. Prices will drop. Someone will top a new benchmark next week.</p>
-<p data-glean-id="art-p-37" data-glean-edit-id="t-f580a182">But the core idea is likely to stay with us for a while: break text into tokens, let every token pay attention to every other one, stack that many times, and predict what comes next. Once you understand that, the product announcements get a lot less mysterious, and you can judge each new model on what it does for your work.</p>
-<p data-glean-id="art-p-38" data-glean-edit-id="t-4c82ea81">I'm curious which one you've settled on, and why. Have you found one that clearly wins for the kind of work you do?</p>
-<p class="art-disclaimer" data-glean-id="art-disclaimer" data-glean-edit-id="t-19ef4a60">The views here are my own. Model names, plans and prices are based on publicly available information as of December 23, 2026, and change often. Check each provider's site for the latest.</p>
-<h2 class="art-h2" id="h2-sources" data-glean-id="h2-sources" data-glean-edit-id="t-1a126e2c">Sources</h2>
-<ul class="art-list" data-glean-id="list-models-overview-claude-platfo"><li data-glean-edit-id="t-7fa58a54"><a href="https://platform.claude.com/docs/en/models/overview" target="_blank" rel="noopener">Models overview, Claude Platform Docs</a></li><li data-glean-edit-id="t-c0e0b0a5"><a href="https://www.anthropic.com/claude/opus" target="_blank" rel="noopener">Claude Opus, Anthropic</a></li><li data-glean-edit-id="t-e2a62810"><a href="https://en.wikipedia.org/wiki/Claude_(AI)" target="_blank" rel="noopener">Claude (AI), Wikipedia</a></li><li data-glean-edit-id="t-bc91283d"><a href="https://www.techtimes.com/articles/332835/20261222/anthropic-launches-claude-opus-56-sonnet-56-enhanced-coding-capabilities.htm" target="_blank" rel="noopener">Anthropic Launches Claude Opus 5.6 and Sonnet 5.6, Tech Times</a></li><li data-glean-edit-id="t-cebd4adb"><a href="https://toloka.ai/blog/gpt-models-explained/" target="_blank" rel="noopener">GPT models 2026 explained, Toloka</a></li><li data-glean-edit-id="t-92648261"><a href="https://whizi.io/resources/chatgpt-model-history/" target="_blank" rel="noopener">ChatGPT Models: All 30 Versions, Whizi</a></li><li data-glean-edit-id="t-27d07972"><a href="https://www.scriptbyai.com/timeline-of-chatgpt/" target="_blank" rel="noopener">OpenAI and ChatGPT Timeline, ScriptByAI</a></li><li data-glean-edit-id="t-5a47285b"><a href="https://mungomash.com/ai/models/" target="_blank" rel="noopener">The frontier AI models, right now, Mungomash</a></li><li data-glean-edit-id="t-59f28364"><a href="https://platform.teamai.com/blog/large-language-models-llms/gemini-models-explained-the-complete-2026-guide/" target="_blank" rel="noopener">Gemini Models Compared, TeamAI</a></li><li data-glean-edit-id="t-ec879848"><a href="https://felloai.com/gemini-pricing/" target="_blank" rel="noopener">Gemini Pricing 2026, Fello AI</a></li><li data-glean-edit-id="t-25c868f3"><a href="https://gemini.google/subscriptions/" target="_blank" rel="noopener">Google AI Pro and Ultra subscriptions, Google</a></li><li data-glean-edit-id="t-c74f0c3e"><a href="https://www.izzedo.chat/blog/gemini-4-carbon" target="_blank" rel="noopener">Gemini 4 Carbon vs Neon vs Hydrogen, Izzedo</a></li></ul>
+        <div class="article-body">
+<p class="art-lede">I spend most of my working life thinking about infrastructure: compute, storage, networks, and how to keep them running. So when AI tools started showing up in every conversation, I did what infrastructure people tend to do. I wanted to know what was going on under the hood before I trusted it.</p>
+<p>This post is what I wish someone had handed me at the start. First, a plain-language look at the transformer, the design almost every modern AI chatbot is built on. Then a practical comparison of the models you can actually pick today in Claude, ChatGPT and Gemini, because the names alone are confusing.</p>
+<h2 class="art-h2" id="h2-part-1-what-a-transformer-is-without-the">Part 1: What a transformer is, without the math</h2>
+<p>The transformer came out of a 2017 research paper from Google called "Attention Is All You Need." Nearly every major chatbot since then, including the ones in this post, builds on that idea. The details have changed a lot. The core hasn't.</p>
+<p>At its heart, a large language model does one thing: given some text, it predicts what comes next. One small piece at a time. Everything else, from writing code to summarizing a contract, comes out of doing that one thing extremely well.</p>
+<p>Here's roughly how a single response gets made.</p>
+<h3 class="art-h">1. Text becomes tokens</h3>
+<p>The model doesn't read words the way we do. It breaks text into tokens, which are chunks of a word, a whole short word, or punctuation. "Modernization" might become two or three tokens. This is also why AI pricing and limits are quoted in tokens rather than words.</p>
+<h3 class="art-h">2. Tokens become numbers with meaning</h3>
+<p>Each token is turned into a long list of numbers called an embedding. You can think of it as coordinates on a huge map of meaning. Words used in similar ways end up near each other, so "server" sits closer to "host" than to "banana."</p>
+<p>The model also adds information about position, because "the migration failed after the upgrade" and "the upgrade failed after the migration" use the same words and mean very different things.</p>
+<h3 class="art-h">3. Attention: every word looks at every other word</h3>
+<p>This is the part that made transformers a breakthrough.</p>
+<p>For each token, the model asks: which other tokens in this text matter for understanding me? In the sentence "The team moved the database to the new cluster because it was running out of capacity," attention is how the model works out that "it" most likely refers to the old setup, not the team.</p>
+<p>Mechanically, each token produces three things: a query (what am I looking for?), a key (what do I contain?) and a value (what do I pass along if I'm relevant?). Each token's query is compared against every other token's key, and the best matches pull in more of that token's value.</p>
+<p>The model doesn't do this once. It runs many attention "heads" side by side, each free to pick up a different kind of relationship. One might track grammar, another who did what, another topic.</p>
+<p>If you come from infrastructure, here's a comparison that helped me. Older language models read text in order, one word after another, like a single-threaded process. Attention lets every token look at every other token at the same time. That is massively parallel work, and it's exactly what GPUs are good at. It's a big part of why AI and data center design are now so closely linked.</p>
+<h3 class="art-h">4. Stack it, many times</h3>
+<p>One attention step plus a small processing step makes a layer. Large models stack dozens of these layers, sometimes many more. Early layers pick up simple patterns. Later layers build much more abstract ones, like intent, tone, or whether a piece of code will actually compile.</p>
+<h3 class="art-h">5. Predict the next token, then repeat</h3>
+<p>At the end, the model produces a probability for every possible next token and picks one. That token gets added to the text, and the whole process runs again for the next one. A long answer is thousands of these small predictions in a row.</p>
+<p>That loop also explains a few things you've probably noticed. Answers appear word by word because they really are generated that way. And a model can sound confident while being wrong, because it's producing the most likely continuation, not checking a database of facts.</p>
+<h3 class="art-h">How a model learns all this</h3>
+<p>Training happens in broad stages.</p>
+<p>First comes pretraining. The model reads an enormous amount of text and keeps predicting the next token, adjusting billions of internal settings, called parameters, every time it guesses wrong. This is where it picks up language, facts and patterns, and it's the expensive part that needs huge GPU clusters.</p>
+<p>Then comes fine-tuning. A pretrained model is good at continuing text but isn't a helpful assistant yet. Companies train it further on examples of good conversations, and use feedback from people and automated checks to reward answers that are helpful, accurate and safe. This stage is a big reason Claude, ChatGPT and Gemini feel different from each other even though the core design is similar.</p>
+<h3 class="art-h">Two ideas behind today's models</h3>
+<p>A couple of newer ideas show up in almost every product page now, so it's worth knowing them.</p>
+<p>The first is the context window: how much text the model can consider at once, measured in tokens. Not long ago, this was a major difference between vendors. Today, the current models from all three companies handle about a million tokens. That's roughly several long books' worth of text in one go.</p>
+<p>The second is thinking, also called reasoning. Modern models can spend extra tokens working through a problem before they give you a final answer, a bit like showing their work on scratch paper. More thinking usually means better answers on hard problems, but slower and more expensive ones. All three companies now let you choose how much effort the model spends.</p>
+<h2 class="art-h2" id="h2-part-2-claude-vs-chatgpt-vs-gemini">Part 2: Claude vs ChatGPT vs Gemini</h2>
+<p>Here's the first thing to know: each company doesn't have one model. It has a family, arranged in tiers, from big and slow to small and fast. Comparing "Claude vs ChatGPT" without saying which model you mean is a bit like comparing two car brands without saying which car.</p>
+<p>The second thing: this changes fast. Every model below was released or updated within the last few months. Treat this as a snapshot as of December 23, 2026.</p>
+<h3 class="art-h">The current lineups, tier by tier</h3>
+<p>This lines up roughly comparable tiers. It's an approximation, since each company draws its tiers a little differently. Prices are what developers pay per million tokens through each company's API (input / output), not what you pay for the chat app.</p>
+<div class="table-wrap"><table><thead><tr><th scope="col">Tier</th><th scope="col">Claude (Anthropic)</th><th scope="col">ChatGPT (OpenAI)</th><th scope="col">Gemini (Google)</th></tr></thead><tbody><tr><th scope="row">Most capable</th><td>Claude Fable 5.2, $8 / $40</td><td>GPT-6.3 Astra, $8 / $40</td><td>Gemini 4 Carbon, $4 / $20</td></tr><tr><th scope="row">Strong, everyday heavy lifting</th><td>Claude Opus 5.6, $4 / $20</td><td>GPT-6.2 Sol, $2 / $10</td><td>Gemini 4 Neon, $3 / $15</td></tr><tr><th scope="row">Balanced speed and cost</th><td>Claude Sonnet 5.6, $2 / $10</td><td>GPT-6.1 Terra, $1 / $5</td><td>Gemini Helium, $1.50 / $7.50</td></tr><tr><th scope="row">Fastest and cheapest</th><td>Claude Haiku 5.5, from $0.10 / $0.50</td><td>GPT-6 Luna, $0.10 / $0.50</td><td>Gemini 3.5 Flash-Lite, $0.30 / $2.50</td></tr></tbody></table></div>
+<p>A few notes behind that table:</p>
+<ul class="art-list"><li><strong>Claude:</strong> Anthropic's tiers are Haiku, Sonnet, Opus and Mythos, from smallest to largest. Fable is the publicly available version of the Mythos-class model, with extra safeguards in high-risk areas such as cybersecurity and biology. Mythos itself is limited to verified organizations. Anthropic recommends starting with Opus 5.6 for most work and moving up to Fable 5.2 for the most demanding reasoning and long-running agent tasks. (<a href="https://platform.claude.com/docs/en/models/overview" target="_blank" rel="noopener">Anthropic models overview</a>, <a href="https://en.wikipedia.org/wiki/Claude_(AI)" target="_blank" rel="noopener">Wikipedia</a>)</li><li><strong>ChatGPT:</strong> GPT-6.3 Astra, released December 11, is OpenAI's flagship and the first Astra that takes audio and video directly as input. GPT-6.2 Sol is the main model in ChatGPT's Chat tab on paid plans. (<a href="https://toloka.ai/blog/gpt-models-explained/" target="_blank" rel="noopener">Toloka GPT guide</a>, <a href="https://mungomash.com/ai/models/" target="_blank" rel="noopener">model tracker</a>)</li><li><strong>Gemini:</strong> Google dropped the old "Pro" and "Flash" names for its Gemini 4 models. Carbon is its strongest. Helium replaced Hydrogen as the default model in the Gemini app on December 18, at the same price. Gemini 3.8 Flash, at $0.75 / $3.75 until December 31, is also a strong budget option, though Google's pricing page shows that rate doubling on January 1, 2027. (<a href="https://platform.teamai.com/blog/large-language-models-llms/gemini-models-explained-the-complete-2026-guide/" target="_blank" rel="noopener">TeamAI Gemini guide</a>, <a href="https://felloai.com/gemini-pricing/" target="_blank" rel="noopener">Gemini pricing</a>)</li></ul>
+<h3 class="art-h">What you get in the chat apps</h3>
+<p>Most people won't touch an API. They'll open the app. Here's what each plan gives you right now.</p>
+<div class="table-wrap"><table><thead><tr><th scope="col">Plan level</th><th scope="col">Claude</th><th scope="col">ChatGPT</th><th scope="col">Gemini</th></tr></thead><tbody><tr><th scope="row">Free</th><td>Sonnet 5.6 is the default</td><td>GPT-6 Luna</td><td>Auto picks Helium or a lightweight model for each prompt</td></tr><tr><th scope="row">Standard paid plan</th><td>Opus 5.6 on Pro and higher plans</td><td>GPT-6.2 Sol in Chat, with GPT-6.3 Astra in Work and Codex on Plus</td><td>Gemini 4 Neon on Google AI Pro ($19.99 a month in the US)</td></tr><tr><th scope="row">Top model in the app</th><td>Opus 5.6 is Anthropic's recommended daily driver on paid plans</td><td>GPT-6.3 Astra in Work and Codex; Pro plans also get GPT-6 Pro</td><td>Gemini 4 Carbon only on Google AI Ultra (from $99.99 a month)</td></tr></tbody></table></div>
+<p>Sources: <a href="https://www.anthropic.com/claude/opus" target="_blank" rel="noopener">Anthropic Opus page</a>, <a href="https://www.techtimes.com/articles/332835/20261222/anthropic-launches-claude-opus-56-sonnet-56-enhanced-coding-capabilities.htm" target="_blank" rel="noopener">Tech Times</a>, <a href="https://whizi.io/resources/chatgpt-model-history/" target="_blank" rel="noopener">ChatGPT model history</a>, <a href="https://gemini.google/subscriptions/" target="_blank" rel="noopener">Google AI plans</a>, <a href="https://www.izzedo.chat/blog/gemini-4-carbon" target="_blank" rel="noopener">Gemini 4 Carbon guide</a>.</p>
+<h3 class="art-h">The differences that actually matter</h3>
+<p>On paper, these families look more alike than ever. All three have tiered models, million-token context windows, adjustable thinking, and image input. The differences are in where each one puts its effort.</p>
+<p><strong>Claude is built around long, careful work.</strong> Anthropic pitches Opus 5.6 as the model for long-running coding and knowledge work across large codebases and sets of documents, with a big step up in vision for engineering, 3D and video. Even the free tier now gets Sonnet 5.6, which beat the previous Opus on Anthropic's own coding benchmark. If your work is large documents, long projects or code, Claude is designed for that. (<a href="https://www.anthropic.com/claude/opus" target="_blank" rel="noopener">Anthropic</a>, <a href="https://www.techtimes.com/articles/332835/20261222/anthropic-launches-claude-opus-56-sonnet-56-enhanced-coding-capabilities.htm" target="_blank" rel="noopener">Tech Times</a>)</p>
+<p><strong>ChatGPT is the broadest all-rounder, and the most multimedia.</strong> GPT-6.3 Astra takes audio and video directly, and a new Persistent mode lets it keep working on a single task for hours. ChatGPT also hides much of the model choice behind reasoning levels, from Instant to Extra High, and since December 14 it has been merging its Chat and Work tabs into one conversation. (<a href="https://toloka.ai/blog/gpt-models-explained/" target="_blank" rel="noopener">Toloka</a>, <a href="https://www.scriptbyai.com/timeline-of-chatgpt/" target="_blank" rel="noopener">ScriptByAI timeline</a>)</p>
+<p><strong>Gemini wins on being everywhere you already work.</strong> Gemini reads text, images, video, audio and documents, and it lives inside Gmail, Docs, Sheets, Meet and Google Search. Its top model, Carbon, is designed to think longer and check its own work before answering. Google says it uses more tokens to "explore thoroughly, reason deeply, and run extended verification loops." That makes it thorough, but slower. (<a href="https://www.izzedo.chat/blog/gemini-4-carbon" target="_blank" rel="noopener">Gemini 4 Carbon guide</a>, <a href="https://gemini.google/subscriptions/" target="_blank" rel="noopener">Google AI plans</a>)</p>
+<h3 class="art-h">A word on benchmarks</h3>
+<p>Every launch comes with a table showing the new model winning. OpenAI says GPT-6.3 Astra leads seven of nine benchmarks against Claude and Gemini models. Anthropic shows Sonnet 5.6 beating its previous Opus at coding. Google shows Carbon admitting when it doesn't know something far more often than Argon, the Gemini 4 model it's built on.</p>
+<p>They're not lying. But each company picks the tests, and the scores move every few weeks. I treat launch benchmarks as a hint about what a model is good at, not a ranking.</p>
+<h2 class="art-h2" id="h2-how-i-d-actually-choose">How I'd actually choose</h2>
+<p>After all that, here's my honest, practical take.</p>
+<ul class="art-list"><li><strong>Just starting out?</strong> Use the free tier of all three for a week on your real work. The free models today are better than the best paid models were not long ago.</li><li><strong>Pay for one, not three.</strong> Pick the one that fits where you already spend your day. If you live in Google Workspace, Gemini has a natural advantage. If you write a lot of long documents or code, try Claude. If you want one app that does a bit of everything, including voice and video, ChatGPT is hard to beat.</li><li><strong>Match the tier to the task.</strong> You don't need the biggest model to summarize an email. The smaller tiers are faster and cost a fraction as much, which matters a lot once you're building something at scale.</li><li><strong>Test on your own work.</strong> A model that tops a leaderboard can still miss what matters for your documents, your code or your industry.</li><li><strong>Check for company-approved tools first.</strong> For anything work-related, use the AI tools and accounts your organization approves, and keep confidential information out of personal accounts.</li></ul>
+<h2 class="art-h2" id="h2-the-part-that-won-t-change">The part that won't change</h2>
+<p>Model names will look different in three months. Prices will drop. Someone will top a new benchmark next week.</p>
+<p>But the core idea is likely to stay with us for a while: break text into tokens, let every token pay attention to every other one, stack that many times, and predict what comes next. Once you understand that, the product announcements get a lot less mysterious, and you can judge each new model on what it does for your work.</p>
+<p>I'm curious which one you've settled on, and why. Have you found one that clearly wins for the kind of work you do?</p>
+<p class="art-disclaimer">The views here are my own. Model names, plans and prices are based on publicly available information as of December 23, 2026, and change often. Check each provider's site for the latest.</p>
+<h2 class="art-h2" id="h2-sources">Sources</h2>
+<ul class="art-list"><li><a href="https://platform.claude.com/docs/en/models/overview" target="_blank" rel="noopener">Models overview, Claude Platform Docs</a></li><li><a href="https://www.anthropic.com/claude/opus" target="_blank" rel="noopener">Claude Opus, Anthropic</a></li><li><a href="https://en.wikipedia.org/wiki/Claude_(AI)" target="_blank" rel="noopener">Claude (AI), Wikipedia</a></li><li><a href="https://www.techtimes.com/articles/332835/20261222/anthropic-launches-claude-opus-56-sonnet-56-enhanced-coding-capabilities.htm" target="_blank" rel="noopener">Anthropic Launches Claude Opus 5.6 and Sonnet 5.6, Tech Times</a></li><li><a href="https://toloka.ai/blog/gpt-models-explained/" target="_blank" rel="noopener">GPT models 2026 explained, Toloka</a></li><li><a href="https://whizi.io/resources/chatgpt-model-history/" target="_blank" rel="noopener">ChatGPT Models: All 30 Versions, Whizi</a></li><li><a href="https://www.scriptbyai.com/timeline-of-chatgpt/" target="_blank" rel="noopener">OpenAI and ChatGPT Timeline, ScriptByAI</a></li><li><a href="https://mungomash.com/ai/models/" target="_blank" rel="noopener">The frontier AI models, right now, Mungomash</a></li><li><a href="https://platform.teamai.com/blog/large-language-models-llms/gemini-models-explained-the-complete-2026-guide/" target="_blank" rel="noopener">Gemini Models Compared, TeamAI</a></li><li><a href="https://felloai.com/gemini-pricing/" target="_blank" rel="noopener">Gemini Pricing 2026, Fello AI</a></li><li><a href="https://gemini.google/subscriptions/" target="_blank" rel="noopener">Google AI Pro and Ultra subscriptions, Google</a></li><li><a href="https://www.izzedo.chat/blog/gemini-4-carbon" target="_blank" rel="noopener">Gemini 4 Carbon vs Neon vs Hydrogen, Izzedo</a></li></ul>
         </div>
-        <aside class="next-read" data-glean-id="next-read">
+        <aside class="next-read">
           <a href="index.html#article">
             <p class="meta">Also by Praveen · 4 min read</p>
             <h3>What I Wish Teams Asked Before Starting an Infrastructure Modernization Project</h3>
@@ -961,17 +320,11 @@ footer .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; g
     </div>
   </section>
 </main>
-<footer data-glean-id="site-footer">
-  <div class="wrap" data-glean-edit-id="t-5ceed759">
+<footer>
+  <div class="wrap">
     <span>© 2026 Praveen Kumar T</span>
     <span>Views are my own.</span>
   </div>
 </footer>
-<script>
-  if (window.GleanBridge) {
-    window.GleanBridge.postMessage({ actionId: 'export-pdf', type: 'glean-add-menu', metadata: { label: 'Export as PDF', icon: 'export' } });
-    window.GleanBridge.onMessage('action', function(data) { if (data.actionId === 'export-pdf') window.print(); });
-  }
-</script>
-
-<footer data-glean-ai-provenance="visible" role="contentinfo">Co-authored with AI from Glean · gen:a6a3d6afbcae41f4bc57abe9d43d5a15.1 · 2026-12-22T19:23:45Z</footer></body></html>
+</body>
+</html>
