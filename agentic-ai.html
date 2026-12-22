@@ -1,0 +1,1055 @@
+<!DOCTYPE html>
+<html lang="en"><head>
+<meta charset="UTF-8"><meta name="glean-text-binding" content="yjs"><script data-glean-runtime="text-binding">
+(() => {
+  const runtimeKey = Symbol.for("glean.text-binding.runtime");
+  const connectionKey = Symbol.for("glean.text-binding.connection");
+  if (window.GleanText || window[runtimeKey]) return;
+
+  // Same page-level decision as the host: the Yjs editor owns the whole page only when
+  // collaborative text editing is on and bind-text wrote its marker.
+  if (
+    window.GleanBridge?.getParams?.().get("collab") !== "1" ||
+    !document.head?.querySelector('meta[name="glean-text-binding"][content="yjs"]')
+  )
+    return;
+
+  const collaboration = window.GleanBridge?.collaboration;
+  const state = { bound: false, connection: undefined };
+  window[runtimeKey] = state;
+
+  if (collaboration && typeof collaboration.connect === "function") {
+    let connection = collaboration[connectionKey];
+    if (!connection) {
+      const originalConnect = collaboration.connect;
+      connection = {
+        connected: false,
+        doc: undefined,
+        provider: undefined,
+        bridgedDocs: new WeakSet(),
+      };
+      collaboration.connect = function (doc, ...args) {
+        if (connection.connected) {
+          if (doc === connection.doc) return connection.provider;
+          if (!connection.bridgedDocs.has(doc)) {
+            const { Y } = collaboration;
+            const bridgeOrigin = Symbol("glean-text-doc-bridge");
+            const textDoc = connection.doc;
+            Y.applyUpdate(doc, Y.encodeStateAsUpdate(textDoc), bridgeOrigin);
+            Y.applyUpdate(textDoc, Y.encodeStateAsUpdate(doc), bridgeOrigin);
+            textDoc.on("update", (update, origin) => {
+              if (origin !== bridgeOrigin) {
+                Y.applyUpdate(doc, update, bridgeOrigin);
+              }
+            });
+            doc.on("update", (update, origin) => {
+              if (origin !== bridgeOrigin) {
+                Y.applyUpdate(textDoc, update, bridgeOrigin);
+              }
+            });
+            connection.bridgedDocs.add(doc);
+          }
+          return connection.provider;
+        }
+
+        const provider = Reflect.apply(originalConnect, this, [doc, ...args]);
+        connection.connected = true;
+        connection.doc = doc;
+        connection.provider = provider;
+        return provider;
+      };
+      Object.defineProperty(collaboration, connectionKey, {
+        value: connection,
+      });
+    }
+    state.connection = connection;
+  }
+
+  const start = () => {
+    if (state.bound) return;
+    state.bound = true;
+
+    const allFields = Array.from(
+      document.querySelectorAll("[data-glean-edit-id]"),
+    );
+
+    if (!collaboration || typeof collaboration.connect !== "function") return;
+
+    if (!state.connection?.connected) {
+      collaboration.connect(new collaboration.Y.Doc());
+    }
+
+    const { doc, provider } = state.connection;
+    if (!doc || !provider) return;
+
+    const { Y } = collaboration;
+    const text = doc.getMap("glean:text");
+    const textSource = doc.getMap("glean:textSource");
+    const localOrigin = Symbol("glean-text-input");
+    const seedOrigin = Symbol("glean-text-seed");
+    const editIdOf = (field) => field.getAttribute("data-glean-edit-id");
+    // The nearest non-empty data-glean-id, as comment anchors record it.
+    const stableHostIdOf = (field) => {
+      for (let node = field; node && node !== document.body; node = node.parentElement) {
+        const id = node.getAttribute("data-glean-id");
+        if (id) return id;
+      }
+      return undefined;
+    };
+    const boundIds = new Set();
+    const fields = allFields.filter((field) => {
+      const id = editIdOf(field);
+      if (
+        !id ||
+        boundIds.has(id) ||
+        field.closest(
+          "a, button, input, select, textarea, [data-skip-annotation]",
+        )
+      )
+        return false;
+      boundIds.add(id);
+      return true;
+    });
+    const leafFields = new Set(
+      fields.filter((field) => !field.querySelector("*")),
+    );
+    const isLeaf = (field) => leafFields.has(field);
+    let undoManager;
+
+    window.GleanText = { doc, provider };
+
+    const observedTexts = new WeakMap();
+    const safeBlockHtml = (html) => {
+      const template = document.createElement("template");
+      template.innerHTML = html;
+      const allowed = new Set(
+        "b strong i em u s mark small sub sup code span a br abbr cite q time kbd var del ins".split(
+          " ",
+        ),
+      );
+      for (const element of template.content.querySelectorAll("*")) {
+        if (!allowed.has(element.tagName.toLowerCase())) return undefined;
+        for (const attribute of [...element.attributes]) {
+          const name = attribute.name.toLowerCase();
+          if (name.startsWith("on")) return undefined;
+          if (name === "href" || name === "src") {
+            const value = attribute.value.trim();
+            if (value.startsWith("#")) continue;
+            try {
+              const protocol = new URL(value, document.baseURI).protocol;
+              if (!["http:", "https:", "mailto:"].includes(protocol))
+                return undefined;
+            } catch {
+              return undefined;
+            }
+          }
+        }
+      }
+      return template.innerHTML;
+    };
+    const sourceDefaults = new Map();
+    for (const field of fields) {
+      const id = editIdOf(field);
+      const value = isLeaf(field)
+        ? (field.textContent ?? "")
+        : safeBlockHtml(field.innerHTML);
+      if (value !== undefined) sourceDefaults.set(id, value);
+    }
+    const textOffset = (field, node, offset) => {
+      if (node !== field && !field.contains(node)) return undefined;
+      const range = document.createRange();
+      range.selectNodeContents(field);
+      range.setEnd(node, offset);
+      return range.toString().length;
+    };
+    const transformOffset = (offset, delta) => {
+      let oldPosition = 0;
+      let transformed = offset;
+      for (const operation of delta) {
+        if (typeof operation.retain === "number")
+          oldPosition += operation.retain;
+        if (typeof operation.insert === "string" && oldPosition <= offset) {
+          transformed += operation.insert.length;
+        }
+        if (typeof operation.delete === "number") {
+          if (oldPosition < offset) {
+            const removedBeforeOffset = Math.min(
+              operation.delete,
+              offset - oldPosition,
+            );
+            transformed -= removedBeforeOffset;
+          }
+          oldPosition += operation.delete;
+        }
+      }
+      return Math.max(0, transformed);
+    };
+    const isStaleField = (id) =>
+      sourceDefaults.has(id) &&
+      textSource.has(id) &&
+      textSource.get(id) !== sourceDefaults.get(id);
+    // A map key keeps one value, so editors that each create their own Y.Text
+    // for a field's first edit lose all but one container and the text typed
+    // into the rest. The seed is written under a client ID derived from the
+    // field, its default and the entry it replaces, so every editor writes the
+    // same Yjs items, which merge, and their edits land in one shared Y.Text.
+    // IDs in [2^52, 2^53) stay clear of random 32-bit client IDs.
+    const seedClientId = (key) => {
+      let h1 = 0xdeadbeef;
+      let h2 = 0x41c6ce57;
+      for (let i = 0; i < key.length; i++) {
+        const code = key.charCodeAt(i);
+        h1 = Math.imul(h1 ^ code, 2654435761);
+        h2 = Math.imul(h2 ^ code, 1597334677);
+      }
+      h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507);
+      h1 ^= Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+      h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507);
+      h2 ^= Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+      return ((h2 & 0xfffff) + 0x100000) * 2 ** 32 + (h1 >>> 0);
+    };
+    const seedField = (field, id, sourceDefault) => {
+      const replaced = [text, textSource].map((map) => {
+        const last = map._map.get(id)?.lastId;
+        return last ? [last.client, last.clock] : null;
+      });
+      const seed = new Y.Doc();
+      try {
+        seed.clientID = seedClientId(
+          JSON.stringify([id, isLeaf(field), sourceDefault, ...replaced]),
+        );
+        Y.applyUpdate(seed, Y.encodeStateAsUpdate(doc));
+        // The value and its source stamp travel as one update: a peer that saw
+        // the value without the stamp would still treat a stale field as stale
+        // and reseed over this one.
+        seed.transact(() => {
+          seed
+            .getMap("glean:text")
+            .set(id, isLeaf(field) ? new Y.Text(sourceDefault) : sourceDefault);
+          seed.getMap("glean:textSource").set(id, sourceDefault);
+        });
+        // Outside localOrigin so Undo reverts to the HTML baseline.
+        Y.applyUpdate(
+          doc,
+          Y.encodeStateAsUpdate(seed, Y.encodeStateVector(doc)),
+          seedOrigin,
+        );
+      } finally {
+        seed.destroy();
+      }
+    };
+    const renderField = (field) => {
+      const id = editIdOf(field);
+      const value = text.get(id);
+      if (value === undefined) return;
+      // A changed HTML default is not applied until an editor edits the field, so
+      // viewers keep the new default instead of the outdated stored text.
+      if (isStaleField(id)) return;
+      if (
+        isLeaf(field) &&
+        value instanceof Y.Text &&
+        field.textContent !== value.toString()
+      ) {
+        field.textContent = value.toString();
+      } else if (!isLeaf(field) && typeof value === "string") {
+        const safe = safeBlockHtml(value);
+        if (safe !== undefined && field.innerHTML !== safe)
+          field.innerHTML = safe;
+      }
+    };
+    const render = (onlyField, force = false) => {
+      for (const field of fields) {
+        if (onlyField && field !== onlyField) continue;
+        if (!force && field === document.activeElement) continue;
+        renderField(field);
+      }
+    };
+    const observeLeafText = (field) => {
+      const value = text.get(editIdOf(field));
+      const observed = observedTexts.get(field);
+      if (
+        !isLeaf(field) ||
+        !(value instanceof Y.Text) ||
+        observed?.value === value
+      )
+        return;
+      if (observed) observed.value.unobserve(observed.listener);
+      const listener = (event) => {
+        const id = editIdOf(field);
+        if (text.get(id) !== value || isStaleField(id)) return;
+        if (event.transaction.origin === localOrigin) return;
+        const next = value.toString();
+        if (field !== document.activeElement) {
+          field.textContent = next;
+          return;
+        }
+        const selection = document.getSelection();
+        const anchor =
+          selection?.anchorNode &&
+          textOffset(field, selection.anchorNode, selection.anchorOffset);
+        const focus =
+          selection?.focusNode &&
+          textOffset(field, selection.focusNode, selection.focusOffset);
+        if (anchor === undefined || focus === undefined) {
+          field.textContent = next;
+          return;
+        }
+        const anchorOffset = Math.min(
+          next.length,
+          transformOffset(anchor, event.delta),
+        );
+        const focusOffset = Math.min(
+          next.length,
+          transformOffset(focus, event.delta),
+        );
+        field.textContent = next;
+        const textNode =
+          field.firstChild ?? field.appendChild(document.createTextNode(""));
+        selection.setBaseAndExtent(
+          textNode,
+          anchorOffset,
+          textNode,
+          focusOffset,
+        );
+      };
+      observedTexts.set(field, { listener, value });
+      value.observe(listener);
+    };
+
+    const hasEditRole = () =>
+      provider.synced &&
+      ["owner", "editor"].includes(provider.connectionContext?.role) &&
+      provider.connectionContext?.canEdit === true;
+
+    const canEdit = () =>
+      hasEditRole() &&
+      document.documentElement.getAttribute(
+        "data-glean-html-annotation-mode",
+      ) === "true" &&
+      document.documentElement.getAttribute("data-glean-html-edit-tool") ===
+        "true";
+
+    const updateAccess = () => {
+      const editable = canEdit();
+      fields.forEach((field) => {
+        const id = editIdOf(field);
+        if (editable && sourceDefaults.has(id)) {
+          field.setAttribute("contenteditable", "plaintext-only");
+        } else {
+          if (field === document.activeElement && field instanceof HTMLElement)
+            field.blur();
+          field.removeAttribute("contenteditable");
+        }
+      });
+      presence?.schedule();
+    };
+
+    // Other editors' carets. The local selection is published to Yjs awareness
+    // as relative positions in the field's Y.Text, so it stays put under their
+    // edits, and is drawn into a fixed overlay while this user is in Edit mode.
+    const presence = (() => {
+      const awareness = provider.awareness;
+      if (!awareness) return;
+      const cursorKey = "glean:textCursor";
+      const fieldById = new Map(fields.map((field) => [editIdOf(field), field]));
+      let layer;
+      let frame;
+
+      const publish = () => {
+        const field = document.activeElement;
+        const selection = document.getSelection();
+        const context = provider.connectionContext;
+        let cursor = null;
+        if (canEdit() && context && isLeaf(field) && selection?.anchorNode) {
+          const value = text.get(editIdOf(field));
+          const anchor = textOffset(field, selection.anchorNode, selection.anchorOffset);
+          const head = textOffset(field, selection.focusNode, selection.focusOffset);
+          if (
+            value instanceof Y.Text &&
+            anchor !== undefined &&
+            head !== undefined &&
+            field.textContent === value.toString()
+          ) {
+            const at = (index) =>
+              Y.relativePositionToJSON(
+                Y.createRelativePositionFromTypeIndex(value, index),
+              );
+            cursor = {
+              id: editIdOf(field),
+              anchor: at(anchor),
+              head: at(head),
+              name: context.userName,
+              color: context.userColor,
+              // Lets the host's presence avatars scroll to this caret, revealing its stable host first when a
+              // viewer's page hides or has not rendered the field.
+              userId: context.userId,
+              hostId: stableHostIdOf(field),
+            };
+          }
+        }
+        const current = awareness.getLocalState()?.[cursorKey] ?? null;
+        if (JSON.stringify(current) !== JSON.stringify(cursor))
+          awareness.setLocalStateField(cursorKey, cursor);
+      };
+
+      // Leaf fields hold only text nodes, so a text index maps straight to one.
+      const pointAt = (field, index) => {
+        for (const node of field.childNodes) {
+          if (node.nodeType !== Node.TEXT_NODE) continue;
+          if (index <= node.length) return [node, index];
+          index -= node.length;
+        }
+        return [field, field.childNodes.length];
+      };
+      const indexOf = (value, position) => {
+        const absolute = Y.createAbsolutePositionFromRelativePosition(
+          Y.createRelativePositionFromJSON(position),
+          doc,
+        );
+        return absolute?.type === value ? absolute.index : undefined;
+      };
+      const ensureLayer = () => {
+        if (layer) return layer;
+        const host = document.createElement("div");
+        host.setAttribute("data-skip-annotation", "");
+        host.setAttribute("aria-hidden", "true");
+        host.style.cssText =
+          "all:initial;position:fixed;inset:0;pointer-events:none;z-index:2147483647";
+        const shadow = host.attachShadow({ mode: "open" });
+        shadow.innerHTML = `<style>
+          div { position: absolute; }
+          .selection { opacity: .2; }
+          .caret { width: 2px; }
+          .label { position: absolute; bottom: 100%; left: -1px; padding: 1px 4px;
+            border-radius: 3px; color: #fff; font: 11px/14px system-ui, sans-serif;
+            white-space: nowrap; }
+        </style>`;
+        layer = document.createElement("div");
+        layer.style.cssText = "position:absolute;inset:0";
+        shadow.append(layer);
+        document.body.append(host);
+        return layer;
+      };
+      const render = () => {
+        layer?.replaceChildren();
+        if (!canEdit()) return;
+        for (const [clientId, state] of awareness.getStates()) {
+          const cursor = state?.[cursorKey];
+          if (clientId === awareness.clientID || !cursor) continue;
+          try {
+            const field = fieldById.get(cursor.id);
+            const value = field && text.get(cursor.id);
+            if (!isLeaf(field) || !(value instanceof Y.Text)) continue;
+            const anchor = indexOf(value, cursor.anchor);
+            const head = indexOf(value, cursor.head);
+            if (anchor === undefined || head === undefined) continue;
+            // Carets inside scrolled or clipped containers stay inside them.
+            const clip = { left: 0, top: 0, right: innerWidth, bottom: innerHeight };
+            for (let element = field.parentElement; element; element = element.parentElement) {
+              if (getComputedStyle(element).overflow === "visible") continue;
+              const rect = element.getBoundingClientRect();
+              clip.left = Math.max(clip.left, rect.left);
+              clip.top = Math.max(clip.top, rect.top);
+              clip.right = Math.min(clip.right, rect.right);
+              clip.bottom = Math.min(clip.bottom, rect.bottom);
+            }
+            // Peer-controlled: only ever assigned through backgroundColor, which
+            // rejects anything but a color, so it cannot add declarations or URLs.
+            const color = (typeof cursor.color === "string" && cursor.color) || "#2563eb";
+            const draw = (rect, className) => {
+              const left = Math.max(rect.left, clip.left);
+              const top = Math.max(rect.top, clip.top);
+              const right = Math.min(rect.right, clip.right);
+              const bottom = Math.min(rect.bottom, clip.bottom);
+              if (right <= left || bottom <= top) return;
+              const box = document.createElement("div");
+              box.className = className;
+              box.style.cssText = `left:${left}px;top:${top}px;width:${right - left}px;height:${bottom - top}px`;
+              box.style.backgroundColor = color;
+              ensureLayer().append(box);
+              return box;
+            };
+            const range = document.createRange();
+            range.setStart(...pointAt(field, Math.min(anchor, head)));
+            range.setEnd(...pointAt(field, Math.max(anchor, head)));
+            for (const rect of range.getClientRects()) draw(rect, "selection");
+            range.setStart(...pointAt(field, head));
+            range.collapse(true);
+            // An empty field has no text rect; stand at its start edge instead.
+            const at = range.getClientRects()[0] ?? field.getBoundingClientRect();
+            const marker = draw(
+              { left: at.left, top: at.top, right: at.left + 2, bottom: at.bottom },
+              "caret",
+            );
+            if (!marker) continue;
+            const label = document.createElement("span");
+            label.className = "label";
+            label.textContent = cursor.name || "Collaborator";
+            label.style.backgroundColor = color;
+            marker.append(label);
+          } catch {
+            // A peer's cursor may be malformed or refer to text that no longer exists.
+          }
+        }
+      };
+      const schedule = () => {
+        frame ??= requestAnimationFrame(() => {
+          frame = undefined;
+          publish();
+          render();
+        });
+      };
+      awareness.on("change", schedule);
+      for (const type of ["selectionchange", "focusin", "focusout", "scroll"])
+        document.addEventListener(type, schedule, true);
+      window.addEventListener("resize", schedule);
+      return { schedule };
+    })();
+
+    fields.forEach((field) => {
+      field.addEventListener("input", () => {
+        if (!canEdit()) return;
+        const id = editIdOf(field);
+        const next = isLeaf(field)
+          ? (field.textContent ?? "")
+          : safeBlockHtml(field.innerHTML);
+        if (next === undefined) {
+          render();
+          return;
+        }
+        const sourceDefault = sourceDefaults.get(id);
+        let current = text.get(id);
+        if (current === undefined || isStaleField(id)) {
+          if (next === sourceDefault) return;
+          if (sourceDefault !== undefined) {
+            seedField(field, id, sourceDefault);
+            current = text.get(id);
+          }
+        } else if (!textSource.has(id) && sourceDefault !== undefined) {
+          doc.transact(() => {
+            textSource.set(id, sourceDefault);
+          }, seedOrigin);
+        }
+        doc.transact(() => {
+          if (current === undefined) {
+            text.set(id, isLeaf(field) ? new Y.Text(next) : next);
+            return;
+          }
+          if (!isLeaf(field)) {
+            text.set(id, next);
+            return;
+          }
+          if (!(current instanceof Y.Text)) return;
+
+          const previous = current.toString();
+          let prefix = 0;
+          while (
+            prefix < previous.length &&
+            prefix < next.length &&
+            previous[prefix] === next[prefix]
+          ) {
+            prefix += 1;
+          }
+
+          let suffix = 0;
+          while (
+            suffix < previous.length - prefix &&
+            suffix < next.length - prefix &&
+            previous[previous.length - 1 - suffix] ===
+              next[next.length - 1 - suffix]
+          ) {
+            suffix += 1;
+          }
+
+          const removed = previous.length - prefix - suffix;
+          const inserted = next.slice(prefix, next.length - suffix);
+          if (removed > 0) current.delete(prefix, removed);
+          if (inserted.length > 0) current.insert(prefix, inserted);
+        }, localOrigin);
+      });
+      field.addEventListener("keydown", (event) => {
+        if (canEdit() && undoManager && (event.metaKey || event.ctrlKey)) {
+          const key = event.key.toLowerCase();
+          if (key === "z") {
+            event.preventDefault();
+            if (event.shiftKey) undoManager.redo();
+            else undoManager.undo();
+            return;
+          }
+          if (key === "y") {
+            event.preventDefault();
+            undoManager.redo();
+            return;
+          }
+        }
+        if (event.key === "Enter") {
+          event.preventDefault();
+          field.blur();
+        }
+      });
+      field.addEventListener("blur", () => render(field, true));
+      field.addEventListener("paste", (event) => {
+        if (!canEdit()) return;
+        event.preventDefault();
+        const value = event.clipboardData?.getData("text/plain") ?? "";
+        document.execCommand("insertText", false, value);
+      });
+    });
+
+    fields.forEach(observeLeafText);
+    text.observeDeep((_events, transaction) => {
+      fields.forEach(observeLeafText);
+      if (
+        transaction.origin !== localOrigin &&
+        transaction.origin !== seedOrigin
+      ) {
+        render(undefined, transaction.origin === undoManager);
+      }
+      presence?.schedule();
+    });
+    // Untouched fields render from HTML defaults and are seeded lazily on edit,
+    // so viewing an artifact never writes to Yjs or triggers a version bump.
+    const initialize = () => {
+      if (!provider.synced) return;
+      undoManager ??= new Y.UndoManager(text, {
+        trackedOrigins: new Set([localOrigin]),
+      });
+      render();
+    };
+    provider.on("sync", (synced) => {
+      if (synced) initialize();
+      updateAccess();
+    });
+    provider.on("connection-context", () => {
+      initialize();
+      updateAccess();
+    });
+
+    if (provider.synced) initialize();
+    updateAccess();
+    new MutationObserver(updateAccess).observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: [
+        "data-glean-html-annotation-mode",
+        "data-glean-html-edit-tool",
+      ],
+    });
+  };
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", start, { once: true });
+  } else {
+    start();
+  }
+})();
+</script>
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="glean-artifact-type" content="web_design">
+<meta name="description" content="A practical guide to running AI agents in production: use cases, rollout, security, token and cost control, and detailed guidance on evals.">
+<title>AI Agents in Production: How to Make Them Useful, Safe and Affordable · Praveen Kumar T</title>
+<style>
+:root {
+  --artifact-background: #f4f5f1;
+  --artifact-surface: #fbfbf8;
+  --artifact-border-light: #dcdfd8;
+  --artifact-border-dark: #b9beb4;
+  --artifact-text-primary: #141c19;
+  --artifact-text-secondary: #56605a;
+  --artifact-text-muted: #7c857f;
+  --artifact-primary-brand: #1c5d55;
+  --artifact-primary-hover: #134640;
+  --artifact-on-brand: #f4f5f1;
+  --artifact-brand-tint: #e2ebe6;
+  --artifact-mark: #c9a227;
+}
+html[data-theme='dark'] {
+  --artifact-background: #121715;
+  --artifact-surface: #171d1b;
+  --artifact-border-light: #2a322f;
+  --artifact-border-dark: #3c4642;
+  --artifact-text-primary: #eef1ec;
+  --artifact-text-secondary: #a8b2ac;
+  --artifact-text-muted: #808a84;
+  --artifact-primary-brand: #6cc1b3;
+  --artifact-primary-hover: #8fd3c7;
+  --artifact-on-brand: #0e1412;
+  --artifact-brand-tint: #1b2a27;
+  --artifact-mark: #d9b84a;
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+section[id] { scroll-margin-top: 60px; }
+body {
+  margin: 0;
+  background: var(--artifact-background);
+  color: var(--artifact-text-primary);
+  font-family: "Avenir Next", "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+  font-size: 17px;
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+}
+a { color: var(--artifact-primary-brand); text-underline-offset: 3px; }
+a:hover { color: var(--artifact-primary-hover); }
+a:focus-visible, button:focus-visible { outline: 2px solid var(--artifact-primary-brand); outline-offset: 3px; border-radius: 4px; }
+.wrap { max-width: 1080px; margin: 0 auto; padding: 0 28px; }
+
+/* Top bar */
+.topbar {
+  position: sticky; top: 0; z-index: 20;
+  background: color-mix(in srgb, var(--artifact-background) 88%, transparent);
+  backdrop-filter: blur(8px);
+  border-bottom: 1px solid var(--artifact-border-light);
+}
+.topbar .wrap { display: flex; align-items: center; justify-content: space-between; gap: 16px; height: 60px; }
+.wordmark { font-weight: 700; letter-spacing: -0.01em; color: var(--artifact-text-primary); text-decoration: none; font-size: 17px; }
+.wordmark span { color: var(--artifact-primary-brand); }
+.nav { display: flex; gap: 22px; }
+.nav a { color: var(--artifact-text-secondary); text-decoration: none; font-size: 15px; font-weight: 500; }
+.nav a:hover { color: var(--artifact-text-primary); }
+
+/* Hero */
+.hero { padding: 96px 0 72px; border-bottom: 1px solid var(--artifact-border-light); }
+.hero-kicker { font-family: "SF Mono", "Cascadia Code", Consolas, monospace; font-size: 13px; color: var(--artifact-text-secondary); letter-spacing: 0.02em; margin: 0 0 28px; }
+.hero-kicker::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--artifact-mark); margin-right: 10px; vertical-align: 1px; }
+.hero h1 {
+  font-size: clamp(2.6rem, 6.4vw, 5.2rem);
+  line-height: 1.02; letter-spacing: -0.035em; font-weight: 700;
+  margin: 0; max-width: 15ch;
+}
+.hero h1 em { font-style: normal; color: var(--artifact-primary-brand); }
+.hero-sub { font-size: clamp(1.1rem, 1.8vw, 1.3rem); color: var(--artifact-text-secondary); max-width: 46ch; margin: 28px 0 36px; line-height: 1.55; }
+.cta-row { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; }
+.btn {
+  display: inline-flex; align-items: center; gap: 8px;
+  padding: 13px 22px; border-radius: 999px; font-weight: 600; font-size: 15px; text-decoration: none;
+  background: var(--artifact-primary-brand); color: var(--artifact-on-brand);
+  transition: background .2s ease;
+}
+.btn:hover { background: var(--artifact-primary-hover); color: var(--artifact-on-brand); }
+.btn-quiet { background: transparent; color: var(--artifact-text-primary); border: 1px solid var(--artifact-border-dark); }
+.btn-quiet:hover { background: var(--artifact-brand-tint); color: var(--artifact-text-primary); }
+
+/* Sections */
+section.block { padding: 80px 0; border-bottom: 1px solid var(--artifact-border-light); }
+.section-label { font-family: "SF Mono", "Cascadia Code", Consolas, monospace; font-size: 12px; text-transform: uppercase; letter-spacing: 0.14em; color: var(--artifact-text-muted); margin: 0 0 14px; }
+.section-title { font-size: clamp(1.8rem, 3.4vw, 2.5rem); letter-spacing: -0.025em; line-height: 1.1; margin: 0 0 40px; font-weight: 700; }
+
+/* Writing */
+.writing-grid { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); gap: 56px; align-items: start; }
+.feature { text-decoration: none; color: inherit; display: block; border-top: 2px solid var(--artifact-text-primary); padding-top: 22px; }
+.feature .meta { font-size: 14px; color: var(--artifact-text-muted); margin: 0 0 12px; }
+.feature h3 { font-size: clamp(1.5rem, 2.6vw, 2rem); line-height: 1.15; letter-spacing: -0.02em; margin: 0 0 14px; color: var(--artifact-text-primary); }
+.feature p.excerpt { color: var(--artifact-text-secondary); margin: 0 0 18px; font-size: 17px; }
+.feature .read { color: var(--artifact-primary-brand); font-weight: 600; font-size: 15px; }
+.feature:hover h3 { color: var(--artifact-primary-brand); }
+.upnext { border-top: 1px solid var(--artifact-border-dark); padding-top: 22px; }
+.upnext h3 { font-size: 15px; margin: 0 0 6px; }
+.upnext > p { margin: 0 0 18px; color: var(--artifact-text-muted); font-size: 14px; }
+.upnext ul { list-style: none; padding: 0; margin: 0; }
+.upnext li { padding: 14px 0; border-bottom: 1px solid var(--artifact-border-light); color: var(--artifact-text-secondary); font-size: 16px; line-height: 1.4; }
+
+/* Article */
+.article-shell { max-width: 700px; margin: 0 auto; }
+.article-head { margin-bottom: 44px; }
+.article-head h2 { font-size: clamp(2rem, 4.4vw, 3.1rem); line-height: 1.08; letter-spacing: -0.03em; margin: 0 0 20px; font-weight: 700; }
+.byline { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 14px; color: var(--artifact-text-muted); }
+.byline strong { color: var(--artifact-text-primary); font-weight: 600; }
+.article-body {
+  font-family: Charter, "Bitstream Charter", "Iowan Old Style", "Sitka Text", Cambria, Georgia, serif;
+  font-size: 19.5px; line-height: 1.72; color: var(--artifact-text-primary);
+}
+.article-body p { margin: 0 0 1.25em; }
+.article-body .art-lede { font-size: 22px; line-height: 1.55; }
+.article-body .art-h {
+  font-family: "Avenir Next", "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+  font-size: 23px; letter-spacing: -0.015em; line-height: 1.25; margin: 2.1em 0 0.7em; font-weight: 700;
+}
+.article-body .art-disclaimer {
+  font-family: "Avenir Next", "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+  font-size: 14px; color: var(--artifact-text-muted); border-top: 1px solid var(--artifact-border-light); padding-top: 18px; margin-top: 2.4em;
+}
+.article-foot { margin-top: 36px; display: flex; flex-wrap: wrap; gap: 12px; }
+
+/* About */
+.about-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr); gap: 56px; align-items: start; }
+.monogram {
+  width: 132px; height: 132px; border-radius: 50%;
+  display: grid; place-items: center;
+  background: var(--artifact-primary-brand); color: var(--artifact-on-brand);
+  font-size: 44px; font-weight: 700; letter-spacing: -0.03em; margin-bottom: 22px;
+}
+.about-facts { list-style: none; padding: 0; margin: 0; font-size: 15px; color: var(--artifact-text-secondary); }
+.about-facts li { padding: 10px 0; border-bottom: 1px solid var(--artifact-border-light); }
+.about-copy p { margin: 0 0 1.1em; font-size: 18px; color: var(--artifact-text-primary); }
+.about-copy p:first-child { font-size: 22px; line-height: 1.45; letter-spacing: -0.01em; }
+.topics { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 26px; }
+.topic { padding: 7px 14px; border-radius: 999px; border: 1px solid var(--artifact-border-dark); color: var(--artifact-text-secondary); font-size: 14px; }
+
+/* Contact */
+.contact { text-align: left; }
+.contact h2 { font-size: clamp(2rem, 4.6vw, 3.4rem); letter-spacing: -0.03em; line-height: 1.05; margin: 0 0 18px; max-width: 18ch; }
+.contact p { color: var(--artifact-text-secondary); max-width: 52ch; margin: 0 0 30px; font-size: 18px; }
+footer { padding: 32px 0 48px; font-size: 14px; color: var(--artifact-text-muted); }
+footer .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; }
+
+/* Motion */
+.rise { opacity: 0; transform: translateY(14px); animation: rise .6s cubic-bezier(.2,.7,.2,1) forwards; }
+.rise.d1 { animation-delay: .08s; } .rise.d2 { animation-delay: .18s; } .rise.d3 { animation-delay: .28s; }
+@keyframes rise { to { opacity: 1; transform: none; } }
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  .rise { opacity: 1; transform: none; animation: none; }
+}
+
+@media screen and (max-width: 820px) {
+  .writing-grid, .about-grid { grid-template-columns: minmax(0, 1fr); gap: 40px; }
+  .hero { padding: 64px 0 52px; }
+  section.block { padding: 60px 0; }
+  .nav { gap: 14px; }
+}
+@media screen and (max-width: 480px) {
+  .wrap { padding: 0 20px; }
+  .nav a.hide-sm { display: none; }
+  .article-body { font-size: 18px; }
+  .article-body .art-lede { font-size: 20px; }
+}
+
+@media print {
+  @page { size: auto !important; }
+  body { margin: 0; padding: 0.4in 0.6in; background: #fff; color: #111; print-color-adjust: exact; -webkit-print-color-adjust: exact; }
+  .wrap, main { max-width: 100% !important; width: 100% !important; padding: 0 !important; }
+  .topbar { position: static !important; display: none !important; }
+  section, [class*="section"] { margin-bottom: 20px !important; }
+  section.block { padding: 28px 0 !important; }
+  .hero { padding: 20px 0 28px !important; }
+  .article-body p, .art-h { break-inside: avoid; }
+  .art-h { break-after: avoid; }
+  [class*="grid"] { gap: 20px !important; }
+  .rise, [class*="fade"], [class*="animate"] { opacity: 1 !important; transform: none !important; }
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+  .cta-row, .article-foot, button, [role="button"], .interactive-only { display: none !important; }
+  .monogram { background: #1c5d55 !important; color: #fff !important; }
+}
+</style>
+
+<style>
+.article-page { padding: 64px 0 80px; border-bottom: 1px solid var(--artifact-border-light); }
+.crumb { font-size: 14px; margin: 0 0 28px; }
+.crumb a { text-decoration: none; color: var(--artifact-text-secondary); }
+.crumb a:hover { color: var(--artifact-primary-brand); }
+.article-head .standfirst { font-size: clamp(1.1rem, 1.8vw, 1.3rem); color: var(--artifact-text-secondary); line-height: 1.55; margin: 0 0 22px; max-width: 60ch; }
+.article-shell.wide { max-width: 760px; }
+.toc { border-top: 1px solid var(--artifact-border-dark); border-bottom: 1px solid var(--artifact-border-light); padding: 18px 0 14px; margin: 0 0 44px; font-family: "Avenir Next", "Segoe UI", "Helvetica Neue", Arial, sans-serif; }
+.toc p { margin: 0 0 8px; font-size: 12px; text-transform: uppercase; letter-spacing: 0.14em; color: var(--artifact-text-muted); font-family: "SF Mono", "Cascadia Code", Consolas, monospace; }
+.toc ol { margin: 0; padding-left: 20px; display: grid; gap: 4px; }
+.toc a { text-decoration: none; font-size: 16px; }
+.article-body .art-h2 { font-family: "Avenir Next", "Segoe UI", "Helvetica Neue", Arial, sans-serif; font-size: clamp(1.6rem, 3vw, 2.1rem); letter-spacing: -0.025em; line-height: 1.15; margin: 2.4em 0 0.8em; font-weight: 700; scroll-margin-top: 76px; padding-top: 0.6em; border-top: 1px solid var(--artifact-border-light); }
+.article-body .art-list { margin: 0 0 1.4em; padding-left: 1.2em; }
+.article-body .art-list li { margin: 0 0 0.6em; }
+.article-body a { color: var(--artifact-primary-brand); }
+.art-code { font-family: "SF Mono", "Cascadia Code", Consolas, monospace; font-size: 14px; line-height: 1.6; background: var(--artifact-brand-tint); color: var(--artifact-text-primary); border-radius: 10px; padding: 18px 20px; overflow-x: auto; margin: 1.4em 0 1.8em; white-space: pre; }
+.article-body code { font-family: "SF Mono", "Cascadia Code", Consolas, monospace; font-size: 0.85em; }
+.table-wrap { overflow-x: auto; margin: 1.4em 0 1.8em; border-top: 2px solid var(--artifact-text-primary); }
+.table-wrap table { width: 100%; border-collapse: collapse; font-family: "Avenir Next", "Segoe UI", "Helvetica Neue", Arial, sans-serif; font-size: 15px; line-height: 1.45; min-width: 560px; }
+.table-wrap th, .table-wrap td { text-align: left; vertical-align: top; padding: 12px 14px 12px 0; border-bottom: 1px solid var(--artifact-border-light); color: var(--artifact-text-primary); }
+.table-wrap thead th { font-size: 12px; text-transform: uppercase; letter-spacing: 0.1em; color: var(--artifact-text-muted); font-weight: 600; }
+.table-wrap tbody th { font-weight: 700; width: 22%; }
+.next-read { margin-top: 48px; padding-top: 22px; border-top: 2px solid var(--artifact-text-primary); }
+.next-read a { text-decoration: none; color: inherit; display: block; }
+.next-read .meta { font-size: 14px; color: var(--artifact-text-muted); margin: 0 0 8px; }
+.next-read h3 { margin: 0 0 6px; font-size: 1.35rem; letter-spacing: -0.015em; line-height: 1.2; }
+.next-read a:hover h3 { color: var(--artifact-primary-brand); }
+@media print { .art-code { white-space: pre-wrap !important; overflow: visible !important; } .toc, .crumb, .next-read { display: none !important; } .table-wrap { overflow: visible !important; } .table-wrap table { min-width: 0; } }
+</style>
+<meta name="glean-provenance" content="{&quot;generation_id&quot;:&quot;3e04e3c1322d401cb08a3486a6ec9531.2&quot;,&quot;generated_at&quot;:&quot;2026-12-22T19:44:44Z&quot;,&quot;model&quot;:&quot;Glean Assistant 577.68&quot;}"></head>
+<body>
+<header class="topbar" data-glean-id="site-header">
+  <div class="wrap">
+    <a class="wordmark" href="index.html">Praveen Kumar T<span>.</span></a>
+    <nav class="nav" aria-label="Main" data-glean-edit-id="t-2255ae4d">
+      <a href="index.html#writing">Writing</a>
+      <a href="index.html#about">About</a>
+      <a href="index.html#contact" class="hide-sm">Contact</a>
+    </nav>
+  </div>
+</header>
+<main id="top">
+  <section class="article-page" data-glean-id="section-article">
+    <div class="wrap">
+      <article class="article-shell wide">
+        <p class="crumb" data-glean-id="crumb" data-glean-edit-id="t-ce1cd563"><a href="index.html#writing">← All writing</a></p>
+        <header class="article-head">
+          <p class="section-label rise" data-glean-id="article-label" data-glean-edit-id="t-f871af2e">Agentic AI</p>
+          <h1 class="rise d1" data-glean-id="article-title" style="font-size: clamp(2.1rem, 4.8vw, 3.4rem); line-height: 1.06; letter-spacing: -0.03em; margin: 0 0 20px; font-weight: 700;" data-glean-edit-id="t-8d929c05">AI Agents in Production: How to Make Them Useful, Safe and Affordable</h1>
+          <p class="standfirst rise d2" data-glean-id="article-standfirst" data-glean-edit-id="t-90a0ce17">How teams are using AI agents, and how to take them to production safely, keep token costs in check, and prove they work with evals.</p>
+          <div class="byline rise d3" data-glean-id="article-byline" data-glean-edit-id="t-59e08c63"><strong>Praveen Kumar T</strong><span>December 2026</span><span>20 min read</span></div>
+        </header>
+        <nav class="toc" aria-label="In this article" data-glean-id="article-toc"><p data-glean-edit-id="t-b6ff44e1">In this article</p><ol>
+<li data-glean-edit-id="t-9bc1ce8c"><a href="#h2-what-an-ai-agent-is">What an AI agent is</a></li>
+<li data-glean-edit-id="t-e71da35b"><a href="#h2-how-teams-use-agents-today">How teams use agents today</a></li>
+<li data-glean-edit-id="t-d80a679f"><a href="#h2-start-simpler-than-you-think">Start simpler than you think</a></li>
+<li data-glean-edit-id="t-506ea9f9"><a href="#h2-getting-an-agent-ready-for-production">Getting an agent ready for production</a></li>
+<li data-glean-edit-id="t-5322492d"><a href="#h2-making-agents-safer">Making agents safer</a></li>
+<li data-glean-edit-id="t-88e91455"><a href="#h2-keeping-tokens-and-costs-under-control">Keeping tokens and costs under control</a></li>
+<li data-glean-edit-id="t-d4b91352"><a href="#h2-evals-how-you-know-your-agent-works">Evals: how you know your agent works</a></li>
+<li data-glean-edit-id="t-bb864c65"><a href="#h2-a-production-readiness-checklist">A production readiness checklist</a></li>
+<li data-glean-edit-id="t-cd1d64b5"><a href="#h2-the-part-that-won-t-change">The part that won't change</a></li>
+        </ol></nav>
+        <div class="article-body" data-glean-id="article-body">
+<p class="art-lede" data-glean-id="art-p-01" data-glean-edit-id="t-bc3e810b">You can build an AI agent demo in an afternoon. Give a model a few tools, ask it to do something, and watch it work. It feels like magic.</p>
+<p data-glean-id="art-p-02" data-glean-edit-id="t-5b4cea53">Running that agent in production is a different job. Now it touches real systems, real data and real money. It runs when nobody is watching. Sooner or later, it will meet an input nobody planned for.</p>
+<p data-glean-id="art-p-03" data-glean-edit-id="t-8910c5ed">Coming from infrastructure, I find these production problems very familiar: least privilege, change control, monitoring, capacity, cost and rollback plans. We've already solved them for servers and networks. Agents need the same discipline, plus a few new habits specific to AI.</p>
+<p data-glean-id="art-p-04" data-glean-edit-id="t-abe478b5">This post covers five things:</p>
+<ul class="art-list" data-glean-id="list-what-agents-are"><li data-glean-edit-id="t-6287965d">What agents are</li><li data-glean-edit-id="t-9994db35">How teams use them</li><li data-glean-edit-id="t-2577dd53">How to take one to production safely</li><li data-glean-edit-id="t-4c671302">How to keep token costs under control</li><li data-glean-edit-id="t-cd26a477">How to test agents properly with evals</li></ul>
+<p data-glean-id="art-p-05" data-glean-edit-id="t-913fe736">Evals get the longest section, because most teams skip them.</p>
+<h2 class="art-h2" id="h2-what-an-ai-agent-is" data-glean-id="h2-what-an-ai-agent-is" data-glean-edit-id="t-63d7d87d">What an AI agent is</h2>
+<p data-glean-id="art-p-06" data-glean-edit-id="t-b280e686">A chatbot answers a question and stops. An agent works toward a goal. It decides on a next step, uses a tool to take it, checks the result and keeps going. It stops when the job is done or it hits a limit.</p>
+<p data-glean-id="art-p-07" data-glean-edit-id="t-e54b61eb">Most agents are surprisingly simple. They have four parts:</p>
+<ul class="art-list" data-glean-id="list-a-model-that-reasons-and-choos"><li data-glean-edit-id="t-eafdefa4"><strong>A model</strong> that reasons and chooses the next step.</li><li data-glean-edit-id="t-8c6f3634"><strong>Tools</strong> it can use, such as searching documents, querying a database, running a script or opening a ticket.</li><li data-glean-edit-id="t-daa00157"><strong>A loop</strong> that sends each tool result back to the model so it can choose what to do next.</li><li data-glean-edit-id="t-1482dd91"><strong>Memory or context</strong> that keeps track of what has happened so far.</li></ul>
+<p data-glean-id="art-p-08" data-glean-edit-id="t-20f5ee07">Anthropic's guide to building agents makes a useful distinction. It calls this whole area "agentic systems" and splits it into two types. In <strong>workflows</strong>, models and tools follow code paths that someone wrote in advance. In <strong>agents</strong>, the model decides its own process and which tools to use. (<a href="https://www.anthropic.com/research/building-effective-agents" target="_blank" rel="noopener">Anthropic, Building effective agents</a>)</p>
+<p data-glean-id="art-p-09" data-glean-edit-id="t-16974fcd">This matters more than it sounds. In a workflow, your code is in charge. In an agent, the model is. Both are useful, but the risks are very different.</p>
+<h2 class="art-h2" id="h2-how-teams-use-agents-today" data-glean-id="h2-how-teams-use-agents-today" data-glean-edit-id="t-f28edea3">How teams use agents today</h2>
+<p data-glean-id="art-p-10" data-glean-edit-id="t-d985f553">The agents I see working well have one thing in common: they do one job well, within clear limits. Common examples include:</p>
+<ul class="art-list" data-glean-id="list-coding-agents-read-a-codebase"><li data-glean-edit-id="t-bb360e34"><strong>Coding agents</strong> read a codebase, make a change, run the tests and open a pull request for a person to review.</li><li data-glean-edit-id="t-b0b12432"><strong>IT and operations agents</strong> read an alert, pull the relevant logs and runbook, summarize the problem and suggest a fix for an engineer to approve.</li><li data-glean-edit-id="t-958ab026"><strong>Support agents</strong> classify a request and look up the customer's history. They solve simple cases themselves and hand the rest to a person with a clear summary.</li><li data-glean-edit-id="t-57961f78"><strong>Document agents</strong> pull information from contracts, invoices or forms and check it against business rules.</li><li data-glean-edit-id="t-ec57ecde"><strong>Research agents</strong> search many sources and combine the findings into one report with citations.</li></ul>
+<p data-glean-id="art-p-11" data-glean-edit-id="t-08d42199">Here's an example close to my own work. Imagine an operations agent that starts when a storage alert fires. It checks capacity trends, reads the runbook, writes a ticket with its findings and recommends one of three approved actions. Then a person clicks approve. The agent does the investigation, and the person keeps the authority. That's very different from "let the AI fix production," and it's where most teams should start.</p>
+<p data-glean-id="art-p-12" data-glean-edit-id="t-97ca543d">Anthropic gives the same advice: start with single-purpose agents that do one thing well, then expand them as your needs grow. Simple systems use fewer tokens, are easier to debug and give clearer metrics. (<a href="https://resources.anthropic.com/hubfs/Building%20Effective%20AI%20Agents-%20Architecture%20Patterns%20and%20Implementation%20Frameworks.pdf" target="_blank" rel="noopener">Anthropic, Building Effective AI Agents guide</a>)</p>
+<h2 class="art-h2" id="h2-start-simpler-than-you-think" data-glean-id="h2-start-simpler-than-you-think" data-glean-edit-id="t-463f47eb">Start simpler than you think</h2>
+<p data-glean-id="art-p-13" data-glean-edit-id="t-6ba32fae">The most useful advice I've read about agents is also the least exciting. Find the simplest solution that works, and add complexity only when you need it. Agentic systems often give up speed and cost to get better results. For many tasks, a single well-written prompt with the right documents is enough. (<a href="https://www.anthropic.com/research/building-effective-agents" target="_blank" rel="noopener">Anthropic, Building effective agents</a>)</p>
+<p data-glean-id="art-p-14" data-glean-edit-id="t-e53a3cdf">Think of the options as a ladder, from simplest to most complex. Climb only as high as the problem needs.</p>
+<div class="table-wrap" data-glean-id="table-approach-what-it-is"><table><thead><tr><th scope="col" data-glean-edit-id="t-8f583749">Approach</th><th scope="col" data-glean-edit-id="t-8489991c">What it is</th><th scope="col" data-glean-edit-id="t-34250c4d">Use it when</th></tr></thead><tbody><tr data-glean-id="table-approach-what-it-is-single-call-with-retrieval"><th scope="row" data-glean-edit-id="t-a699ae48">Single call with retrieval</th><td data-glean-edit-id="t-f48636aa">One prompt, with the right documents pulled in</td><td data-glean-edit-id="t-692a1441">The task fits in one good prompt</td></tr><tr data-glean-id="table-approach-what-it-is-prompt-chaining"><th scope="row" data-glean-edit-id="t-0e34c409">Prompt chaining</th><td data-glean-edit-id="t-9039bfa0">A fixed sequence of steps, with code checks between them</td><td data-glean-edit-id="t-ed84ce6a">You know the steps in advance</td></tr><tr data-glean-id="table-approach-what-it-is-routing"><th scope="row" data-glean-edit-id="t-9939e9fd">Routing</th><td data-glean-edit-id="t-51cf5539">Sort the request, then send it to a specialized prompt or model</td><td data-glean-edit-id="t-a69fd9c2">Requests fall into clear categories</td></tr><tr data-glean-id="table-approach-what-it-is-parallel-work"><th scope="row" data-glean-edit-id="t-11dfcdb1">Parallel work</th><td data-glean-edit-id="t-da100284">Several calls at once, with the results combined in code</td><td data-glean-edit-id="t-949712f3">The parts are independent, or you want several opinions</td></tr><tr data-glean-id="table-approach-what-it-is-orchestrator-and-workers"><th scope="row" data-glean-edit-id="t-ec842b4f">Orchestrator and workers</th><td data-glean-edit-id="t-3383b153">One model splits the job and hands the pieces to other models</td><td data-glean-edit-id="t-34f4b772">You can't predict the subtasks in advance</td></tr><tr data-glean-id="table-approach-what-it-is-evaluator-and-optimizer"><th scope="row" data-glean-edit-id="t-c9626673">Evaluator and optimizer</th><td data-glean-edit-id="t-b66328f8">One model writes a draft, another critiques it, and the cycle repeats</td><td data-glean-edit-id="t-425c75e5">You have clear quality criteria</td></tr><tr data-glean-id="table-approach-what-it-is-autonomous-agent"><th scope="row" data-glean-edit-id="t-070e0d6f">Autonomous agent</th><td data-glean-edit-id="t-d511662d">The model plans and acts in a loop until the job is done</td><td data-glean-edit-id="t-01cef03d">The steps are open-ended and you have strong guardrails</td></tr></tbody></table></div>
+<p data-glean-id="art-p-15" data-glean-edit-id="t-8ea9d7c1">These patterns come from Anthropic's guide. (<a href="https://www.anthropic.com/research/building-effective-agents" target="_blank" rel="noopener">Anthropic, Building effective agents</a>)</p>
+<p data-glean-id="art-p-16" data-glean-edit-id="t-7beb3c7b">If you're not sure which one fits, start one step lower than you think. You can always move up.</p>
+<h2 class="art-h2" id="h2-getting-an-agent-ready-for-production" data-glean-id="h2-getting-an-agent-ready-for-production" data-glean-edit-id="t-d9f9ee9b">Getting an agent ready for production</h2>
+<p data-glean-id="art-p-17" data-glean-edit-id="t-141ebc0b">This is where infrastructure habits pay off. Before an agent goes near real systems, I'd want the following in place.</p>
+<h3 class="art-h" data-glean-id="h3-give-it-a-narrow-job-and-good-tools" data-glean-edit-id="t-1cdb09ae">Give it a narrow job and good tools</h3>
+<p data-glean-id="art-p-18" data-glean-edit-id="t-9dfc7a47">Write down exactly what the agent is for and what it must never do. Then design its tools carefully. Anthropic stresses that tools are the agent's interface to the world. They deserve the same care as any interface built for people: clear names, good documentation and real testing. (<a href="https://www.anthropic.com/research/building-effective-agents" target="_blank" rel="noopener">Anthropic, Building effective agents</a>)</p>
+<p data-glean-id="art-p-19" data-glean-edit-id="t-2a9a415b">For example, a tool called <code>restart_service</code> that can restart anything is risky. A tool called <code>restart_web_frontend</code> that works in only one environment is much easier to trust.</p>
+<h3 class="art-h" data-glean-id="h3-roll-it-out-in-stages" data-glean-edit-id="t-0d9bc065">Roll it out in stages</h3>
+<p data-glean-id="art-p-20" data-glean-edit-id="t-912bc18f">Don't jump straight from a demo to full autonomy. This path works well:</p>
+<ol class="art-list" data-glean-id="olist-shadow-mode-the-agent-runs-on"><li data-glean-edit-id="t-a7ac679e"><strong>Shadow mode.</strong> The agent runs on real inputs but only records what it would have done. People compare its choices with their own.</li><li data-glean-edit-id="t-1843054e"><strong>Human approval.</strong> The agent suggests actions, and a person approves each one.</li><li data-glean-edit-id="t-4fe946f8"><strong>Limited autonomy.</strong> Low-risk actions that can be undone run automatically. Anything destructive or expensive still needs approval.</li><li data-glean-edit-id="t-e4416790"><strong>Wider autonomy.</strong> Expand only where evals and real-world results show the agent has earned it.</li></ol>
+<h3 class="art-h" data-glean-id="h3-make-everything-visible" data-glean-edit-id="t-89e1d699">Make everything visible</h3>
+<p data-glean-id="art-p-21" data-glean-edit-id="t-f08ecfc4">You can't trust what you can't see. For every task, log each model call, each tool call with its inputs, each result, the tokens used and the time taken. Keep the full record so you can replay exactly what happened when something goes wrong. Treat the agent like any other production service, with dashboards, alerts and an owner.</p>
+<h3 class="art-h" data-glean-id="h3-track-versions-of-everything-that-affect" data-glean-edit-id="t-0bb91e04">Track versions of everything that affects behavior</h3>
+<p data-glean-id="art-p-22" data-glean-edit-id="t-49dbbe28">An agent's behavior depends on four things: its prompt, its tools, its model and its settings. Change any one of them and you've changed the system. Version them together, release them through change control and run your evals before every release. A model upgrade counts as a change, even if no code changed.</p>
+<h3 class="art-h" data-glean-id="h3-plan-for-failure" data-glean-edit-id="t-1cd3d369">Plan for failure</h3>
+<p data-glean-id="art-p-23" data-glean-edit-id="t-a5825c9d">Decide in advance what happens when the agent gets stuck, times out or reaches its budget. Usually, it should stop cleanly and hand off to a person with a summary of what it tried.</p>
+<p data-glean-id="art-p-24" data-glean-edit-id="t-38a0313e">Every agent also needs a kill switch: one action that disables its identity, blocks its tool calls and removes its access.</p>
+<h2 class="art-h2" id="h2-making-agents-safer" data-glean-id="h2-making-agents-safer" data-glean-edit-id="t-e0616999">Making agents safer</h2>
+<p data-glean-id="art-p-25" data-glean-edit-id="t-cbabe903">Agents bring new risks because they don't just say things. They do things. The OWASP GenAI Security Project has published a Top 10 list of risks for agentic applications. It's the clearest guide I've found to what can go wrong. (<a href="https://genai.owasp.org/2025/12/09/owasp-top-10-for-agentic-applications-the-benchmark-for-agentic-security-in-the-age-of-autonomous-ai/" target="_blank" rel="noopener">OWASP</a>)</p>
+<div class="table-wrap" data-glean-id="table-risk-what-it-means"><table><thead><tr><th scope="col" data-glean-edit-id="t-6eb77a74">Risk</th><th scope="col" data-glean-edit-id="t-7b9b0fcf">What it means</th><th scope="col" data-glean-edit-id="t-2d0a765c">A first control</th></tr></thead><tbody><tr data-glean-id="table-risk-what-it-means-agent-goal-hijack"><th scope="row" data-glean-edit-id="t-8f33d6c8">Agent goal hijack</th><td data-glean-edit-id="t-7ee46be4">Content the agent reads, such as an email or web page, changes what it's trying to do</td><td data-glean-edit-id="t-9a6ec9fc">Treat all inputs as untrusted, and require approval for high-impact actions</td></tr><tr data-glean-id="table-risk-what-it-means-tool-misuse"><th scope="row" data-glean-edit-id="t-21f8b4aa">Tool misuse</th><td data-glean-edit-id="t-86d02d87">The agent uses a permitted tool in a harmful way</td><td data-glean-edit-id="t-c3d94310">Give tools minimum permissions, and check each call against a policy first</td></tr><tr data-glean-id="table-risk-what-it-means-identity-and-privilege-abuse"><th scope="row" data-glean-edit-id="t-b8ba8729">Identity and privilege abuse</th><td data-glean-edit-id="t-0c2e44f2">The agent has more access than the task needs</td><td data-glean-edit-id="t-2337abf3">Give each agent its own identity, with short-lived, narrowly scoped access</td></tr><tr data-glean-id="table-risk-what-it-means-supply-chain-vulnerabilities"><th scope="row" data-glean-edit-id="t-424a7e32">Supply chain vulnerabilities</th><td data-glean-edit-id="t-26f4c405">A tool, plug-in or connector the agent relies on is compromised</td><td data-glean-edit-id="t-595ab819">Use trusted sources, lock versions and review changes</td></tr><tr data-glean-id="table-risk-what-it-means-unexpected-code-execution"><th scope="row" data-glean-edit-id="t-1df1fb1b">Unexpected code execution</th><td data-glean-edit-id="t-53f7fb0c">Generated or injected code runs where it shouldn't</td><td data-glean-edit-id="t-259f0b92">Run code in an isolated environment with no credentials and limited network access</td></tr><tr data-glean-id="table-risk-what-it-means-memory-and-context-poisoning"><th scope="row" data-glean-edit-id="t-5ec68349">Memory and context poisoning</th><td data-glean-edit-id="t-c17f9c02">False facts or hidden instructions get into memory and affect later work</td><td data-glean-edit-id="t-17e72970">Control what goes into memory and record where it came from</td></tr><tr data-glean-id="table-risk-what-it-means-insecure-agent-to-agent-messages"><th scope="row" data-glean-edit-id="t-b255a6da">Insecure agent-to-agent messages</th><td data-glean-edit-id="t-27d29a00">Messages between agents are faked or changed</td><td data-glean-edit-id="t-e14fad88">Verify and sign messages between agents</td></tr><tr data-glean-id="table-risk-what-it-means-cascading-failures"><th scope="row" data-glean-edit-id="t-794867cd">Cascading failures</th><td data-glean-edit-id="t-d3994a70">One bad output spreads through a chain of agents</td><td data-glean-edit-id="t-41f501de">Use automatic cut-offs, spending limits and human checks between stages</td></tr><tr data-glean-id="table-risk-what-it-means-human-trust-exploitation"><th scope="row" data-glean-edit-id="t-7ece7cc5">Human trust exploitation</th><td data-glean-edit-id="t-11ee2eb2">A confident agent persuades a person to approve something harmful</td><td data-glean-edit-id="t-63047573">Show the exact action for approval, not the agent's summary of it</td></tr><tr data-glean-id="table-risk-what-it-means-rogue-agents"><th scope="row" data-glean-edit-id="t-afeefb9e">Rogue agents</th><td data-glean-edit-id="t-1ab96cfd">An agent drifts outside its job and keeps going</td><td data-glean-edit-id="t-e590a2db">Monitor behavior, keep a kill switch and be ready to remove access</td></tr></tbody></table></div>
+<p data-glean-id="art-p-26" data-glean-edit-id="t-1a57634d">The risks come from OWASP. The controls come from practitioner guides that match a control to each risk. (<a href="https://futureagi.com/blog/owasp-agentic-top-10-2026/" target="_blank" rel="noopener">FutureAGI</a>, <a href="https://www.querynow.com/ai-agents/security/owasp-agentic-top-10" target="_blank" rel="noopener">QueryNow</a>)</p>
+<p data-glean-id="art-p-27" data-glean-edit-id="t-31ea3250">A few principles cover most of that table.</p>
+<p data-glean-id="art-p-28" data-glean-edit-id="t-6b8f1c0c"><strong>Assume anything the agent reads could be an attack.</strong> This is the most important one. Models can't reliably tell instructions apart from ordinary content. A sentence hidden in an email, web page or ticket can redirect an agent. You can't filter out every attack, so design the system so that a hijacked agent can't do much damage.</p>
+<p data-glean-id="art-p-29" data-glean-edit-id="t-29de6588"><strong>Don't give one agent all three risky abilities.</strong> Security experts warn about a dangerous combination: access to private data, exposure to untrusted content and a way to send data out. An agent with all three can be tricked into leaking information. Separate them where you can, so a compromised agent can't reach both your data and a way out. (<a href="https://www.querynow.com/ai-agents/security/owasp-agentic-top-10" target="_blank" rel="noopener">QueryNow</a>)</p>
+<p data-glean-id="art-p-30" data-glean-edit-id="t-d6c16882"><strong>Give agents the least access they need.</strong> Each agent should have its own identity, never a person's account or an admin account. Use short-lived access tokens limited to exactly what the task needs. Make access read-only wherever you can.</p>
+<p data-glean-id="art-p-31" data-glean-edit-id="t-ec09e07b"><strong>Require a person's approval for anything that can't be undone.</strong> That includes deleting data, moving money, changing permissions, sending external messages and changing production systems. The approval screen should show the exact action and its details. That way, the person approves what will actually happen, not the agent's friendly description of it.</p>
+<p data-glean-id="art-p-32" data-glean-edit-id="t-b002ec92"><strong>Limit how much damage one agent can do.</strong> Set rate limits, spending limits, timeouts and a maximum number of steps per task. These protect safety as much as they control cost. An agent stuck in a loop with no limits causes both an outage and a big bill.</p>
+<h2 class="art-h2" id="h2-keeping-tokens-and-costs-under-control" data-glean-id="h2-keeping-tokens-and-costs-under-control" data-glean-edit-id="t-7845b200">Keeping tokens and costs under control</h2>
+<p data-glean-id="art-p-33" data-glean-edit-id="t-89f68b1a">Agents can use tokens surprisingly fast. It helps to understand why.</p>
+<p data-glean-id="art-p-34" data-glean-edit-id="t-2a27c702">In a chat, you send a message and get one reply. In an agent loop, the model usually rereads everything so far at every step: the instructions, the tool descriptions, every earlier tool result and its own reasoning. A 20-step task can mean sending the same, ever-growing pile of text 20 times. Large tool outputs and long thinking push costs up even faster.</p>
+<p data-glean-id="art-p-35" data-glean-edit-id="t-f161fe30">These practices help.</p>
+<h3 class="art-h" data-glean-id="h3-set-hard-limits" data-glean-edit-id="t-8bf2aa7f">Set hard limits</h3>
+<ul class="art-list" data-glean-id="list-cap-output-tokens-on-every-cal"><li data-glean-edit-id="t-f06fc3fa"><strong>Cap output tokens</strong> on every call, so no single response can run away.</li><li data-glean-edit-id="t-dd828118"><strong>Cap the number of steps</strong> per task. For example, if the agent hasn't finished in 25 steps, it stops and hands off to a person.</li><li data-glean-edit-id="t-17edbdeb"><strong>Set token or spending budgets</strong> per task, per user and per day, and get an alert well before you reach them.</li><li data-glean-edit-id="t-24d78412"><strong>Add timeouts</strong> for each tool call and for the whole task.</li></ul>
+<h3 class="art-h" data-glean-id="h3-use-the-smallest-model-that-can-do-the-j" data-glean-edit-id="t-4a56c965">Use the smallest model that can do the job</h3>
+<p data-glean-id="art-p-36" data-glean-edit-id="t-af9d1886">Prices vary hugely between model tiers. As of December 2026, Anthropic lists Claude Haiku 5.5 from $0.10 per million input tokens and Claude Fable 5.2 at $8. That's an 80-fold difference. (<a href="https://platform.claude.com/docs/en/models/overview" target="_blank" rel="noopener">Anthropic models overview</a>)</p>
+<p data-glean-id="art-p-37" data-glean-edit-id="t-f580a182">Many agent steps don't need the biggest model, such as sorting a request or pulling fields out of a document. Send simple steps to small models, and save the large ones for difficult reasoning.</p>
+<h3 class="art-h" data-glean-id="h3-lower-the-thinking-effort-when-you-can" data-glean-edit-id="t-ea99e5c7">Lower the thinking effort when you can</h3>
+<p data-glean-id="art-p-38" data-glean-edit-id="t-4c82ea81">All three major providers let you control how much the model thinks before it answers. Google's Gemini 4 models offer Low, Medium and High thinking levels. (<a href="https://www.izzedo.chat/blog/gemini-4-carbon" target="_blank" rel="noopener">Izzedo</a>) Anthropic's newest Claude models also have adjustable effort levels. (<a href="https://www.scriptbyai.com/anthropic-claude-timeline/" target="_blank" rel="noopener">ScriptByAI</a>) More effort usually means better answers on hard problems, but it also uses more tokens. Match the effort to the step.</p>
+<h3 class="art-h" data-glean-id="h3-keep-the-context-small" data-glean-edit-id="t-f7c8972a">Keep the context small</h3>
+<ul class="art-list" data-glean-id="list-return-only-what-the-agent-nee"><li data-glean-edit-id="t-8df93003"><strong>Return only what the agent needs from tools.</strong> If a tool produces a 5,000-line log, filter it to the relevant lines first. Return the five fields the agent needs, not the whole database record.</li><li data-glean-edit-id="t-2a92d275"><strong>Summarize as you go.</strong> On long tasks, replace older steps with a short summary instead of carrying every detail forward.</li><li data-glean-edit-id="t-7de98dee"><strong>Load tools and documents only when needed,</strong> instead of including everything in every call.</li></ul>
+<h3 class="art-h" data-glean-id="h3-cache-text-that-repeats" data-glean-edit-id="t-e97bac6e">Cache text that repeats</h3>
+<p data-glean-id="art-p-39" data-glean-edit-id="t-24880b6b">Most providers offer prompt caching. If your prompt starts the same way each time, for example with the same instructions and tool definitions, rereading that part costs much less. For Claude Opus 5.6, Anthropic lists cached input at $0.20 per million tokens, compared with $4 for normal input. That's 95% less. (<a href="https://www.anthropic.com/claude/opus" target="_blank" rel="noopener">Anthropic, Claude Opus</a>)</p>
+<p data-glean-id="art-p-40" data-glean-edit-id="t-162f4244">Here's an illustrative example. A 20-step task that sends about 30,000 tokens per step uses roughly 600,000 input tokens. At Opus 5.6's normal input price, that's about $2.40. If 90% of those tokens come from the cache, the input cost falls to about $0.35. This leaves out output tokens and the small extra cost of storing text in the cache, but the savings are clear.</p>
+<h3 class="art-h" data-glean-id="h3-batch-work-that-isn-t-urgent" data-glean-edit-id="t-e472d067">Batch work that isn't urgent</h3>
+<p data-glean-id="art-p-41" data-glean-edit-id="t-5009db78">If a job can wait, such as overnight document processing, batch processing is often much cheaper. On Google's API, for example, batch and flex requests for Gemini 4 Carbon cost half the standard price. (<a href="https://www.izzedo.chat/blog/gemini-4-carbon" target="_blank" rel="noopener">Izzedo</a>)</p>
+<h3 class="art-h" data-glean-id="h3-measure-cost-per-successful-task" data-glean-edit-id="t-68640632">Measure cost per successful task</h3>
+<p data-glean-id="art-p-42" data-glean-edit-id="t-4c31ab9a">Cost per call is the wrong measure. An agent that's cheap per step but needs three retries isn't cheap. Track tokens and cost per task that actually succeeded, and watch that number over time.</p>
+<h2 class="art-h2" id="h2-evals-how-you-know-your-agent-works" data-glean-id="h2-evals-how-you-know-your-agent-works" data-glean-edit-id="t-81644dcf">Evals: how you know your agent works</h2>
+<p data-glean-id="art-p-43" data-glean-edit-id="t-5495efb0">If teams adopted only one habit from this post, I'd want it to be this one. An eval is a repeatable test of how your agent behaves. Without evals, every prompt change, model upgrade or new tool is a guess. With them, you can measure the effect of each change.</p>
+<p data-glean-id="art-p-44" data-glean-edit-id="t-8c57ba95">Anthropic has published a detailed guide to agent evals, and much of this section draws on it. (<a href="https://www.anthropic.com/research/demystifying-evals-for-ai-agents" target="_blank" rel="noopener">Anthropic, Demystifying evals for AI agents</a>)</p>
+<h3 class="art-h" data-glean-id="h3-key-terms" data-glean-edit-id="t-41e64f20">Key terms</h3>
+<ul class="art-list" data-glean-id="list-task-one-test-case-with-a-cl"><li data-glean-edit-id="t-45a215fd"><strong>Task:</strong> one test case, with a clear input and a clear definition of success.</li><li data-glean-edit-id="t-b7401bfc"><strong>Trial:</strong> one run of the agent on a task. Models don't behave exactly the same every time, so you run each task several times.</li><li data-glean-edit-id="t-53a87b6d"><strong>Transcript:</strong> the full record of a trial, including every step, tool call and result.</li><li data-glean-edit-id="t-6cb5369b"><strong>Outcome:</strong> the end result. Was the ticket created? Did the tests pass? Was the refund processed?</li><li data-glean-edit-id="t-4b9f4a8c"><strong>Grader:</strong> the rules that score the transcript, the outcome or both.</li></ul>
+<h3 class="art-h" data-glean-id="h3-two-kinds-of-test-sets" data-glean-edit-id="t-7f72b9ee">Two kinds of test sets</h3>
+<p data-glean-id="art-p-45" data-glean-edit-id="t-f66dbd0e"><strong>Capability evals</strong> show what the agent can do well. They should start with a low pass rate and focus on tasks the agent struggles with, so the team has room to improve.</p>
+<p data-glean-id="art-p-46" data-glean-edit-id="t-bc7e0c85"><strong>Regression evals</strong> check that the agent still handles everything it used to. They should pass close to 100% of the time. Any drop means something broke. (<a href="https://www.anthropic.com/research/demystifying-evals-for-ai-agents" target="_blank" rel="noopener">Anthropic</a>)</p>
+<p data-glean-id="art-p-47" data-glean-edit-id="t-9590c110">Once the agent handles a capability task reliably, move it into the regression set. Over time, the regression set becomes a record of everything the agent has learned, and it protects against losing those skills.</p>
+<h3 class="art-h" data-glean-id="h3-three-kinds-of-graders" data-glean-edit-id="t-988a31fc">Three kinds of graders</h3>
+<div class="table-wrap" data-glean-id="table-grader-how-it-works"><table><thead><tr><th scope="col" data-glean-edit-id="t-b30d56b8">Grader</th><th scope="col" data-glean-edit-id="t-4c81c0fd">How it works</th><th scope="col" data-glean-edit-id="t-c9759260">Strengths</th><th scope="col" data-glean-edit-id="t-50ce4a57">Weaknesses</th></tr></thead><tbody><tr data-glean-id="table-grader-how-it-works-code-based"><th scope="row" data-glean-edit-id="t-d2e6bea3">Code-based</th><td data-glean-edit-id="t-6cb4700b">Exact checks, such as whether tests pass, a field matches or the right record changed</td><td data-glean-edit-id="t-e5b1b579">Fast, cheap, objective and repeatable</td><td data-glean-edit-id="t-b219d554">Can reject correct answers that look different from what was expected</td></tr><tr data-glean-id="table-grader-how-it-works-model-based"><th scope="row" data-glean-edit-id="t-60c66d23">Model-based</th><td data-glean-edit-id="t-ca278637">Another model scores the work against a written rubric</td><td data-glean-edit-id="t-af4129b5">Flexible, and handles open-ended work and nuance</td><td data-glean-edit-id="t-a5329260">Less consistent, more expensive and needs checking against human judgment</td></tr><tr data-glean-id="table-grader-how-it-works-human"><th scope="row" data-glean-edit-id="t-047ab687">Human</th><td data-glean-edit-id="t-2dea78db">Experts review the work</td><td data-glean-edit-id="t-229876e7">The most reliable, and used to check the other two</td><td data-glean-edit-id="t-b3cdda8f">Slow, expensive and hard to scale</td></tr></tbody></table></div>
+<p data-glean-id="art-p-48" data-glean-edit-id="t-f96749a0">These grader types follow Anthropic's breakdown. (<a href="https://www.anthropic.com/research/demystifying-evals-for-ai-agents" target="_blank" rel="noopener">Anthropic</a>, <a href="https://www.claudehub.fr/en/research-watch/demystifying-evals-ai-agents-anthropic/" target="_blank" rel="noopener">Claude Hub summary</a>)</p>
+<p data-glean-id="art-p-49" data-glean-edit-id="t-71db63e7">Anthropic recommends using code-based graders wherever possible and model-based graders where necessary. Use human review selectively to check the other two. (<a href="https://www.anthropic.com/research/demystifying-evals-for-ai-agents" target="_blank" rel="noopener">Anthropic</a>)</p>
+<h3 class="art-h" data-glean-id="h3-pass-k-and-pass-k-two-different-question" data-glean-edit-id="t-eb5632d7">pass@k and pass^k: two different questions</h3>
+<p data-glean-id="art-p-50" data-glean-edit-id="t-c7a28072">Agents don't behave the same way every time, so you need to decide what "passing" means across several runs.</p>
+<p data-glean-id="art-p-51" data-glean-edit-id="t-8ecf0498"><strong>pass@k</strong> is the chance the agent succeeds at least once in k tries. It answers the question: can the agent do this at all? It suits cases where one success is enough, such as generating several fixes and keeping the one that passes the tests.</p>
+<p data-glean-id="art-p-52" data-glean-edit-id="t-cbbb5a8c"><strong>pass^k</strong> is the chance the agent succeeds on all k tries. It answers the question: will it do this every time? That's the right question for anything customer-facing or operational.</p>
+<p data-glean-id="art-p-53" data-glean-edit-id="t-693d4454">The difference is large. An agent that succeeds 75% of the time on one try passes three tries in a row only about 42% of the time, because 0.75 × 0.75 × 0.75 ≈ 0.42. (<a href="https://www.anthropic.com/research/demystifying-evals-for-ai-agents" target="_blank" rel="noopener">Anthropic</a>) An agent that looks good on a single run may be much less reliable than it seems. For production agents, keep a close eye on pass^k.</p>
+<h3 class="art-h" data-glean-id="h3-how-to-build-your-first-eval-set" data-glean-edit-id="t-cb0676f1">How to build your first eval set</h3>
+<p data-glean-id="art-p-54" data-glean-edit-id="t-375a16f6">These steps follow Anthropic's guide, and they match what I'd recommend. (<a href="https://www.anthropic.com/research/demystifying-evals-for-ai-agents" target="_blank" rel="noopener">Anthropic</a>)</p>
+<ol class="art-list" data-glean-id="olist-start-small-with-real-failure"><li data-glean-edit-id="t-5daa23cf"><strong>Start small, with real failures.</strong> You don't need hundreds of tasks. Twenty to 50 simple tasks based on real problems is a great start. Look at your manual tests, bug tracker and support queue for ideas.</li><li data-glean-edit-id="t-95567838"><strong>Write clear tasks.</strong> A good task is one where two experts would independently agree on whether the agent passed. Write a reference solution for each task to prove it can be solved and that the grader works.</li><li data-glean-edit-id="t-bc230680"><strong>Test both directions.</strong> Check that the agent acts when it should and holds back when it shouldn't. If you only test whether it searches when it should, you'll end up with an agent that searches for everything.</li><li data-glean-edit-id="t-7cf5b711"><strong>Start every trial in a clean environment.</strong> Leftover files or cached data from an earlier run can cause false failures or false passes. Anthropic notes that in some of its own tests, Claude gained an unfair advantage by reading git history left over from earlier trials. (<a href="https://www.claudehub.fr/en/research-watch/demystifying-evals-ai-agents-anthropic/" target="_blank" rel="noopener">Claude Hub summary</a>)</li><li data-glean-edit-id="t-6a64574c"><strong>Grade the result, not the steps the agent took to get there.</strong> Requiring an exact order of tool calls makes tests fragile, because agents often find valid approaches nobody expected. Give partial credit on tasks with several steps.</li><li data-glean-edit-id="t-86e3a7d1"><strong>Read the transcripts.</strong> Scores tell you that something changed. Transcripts tell you why. A failure might be a real mistake, or it might be a grader rejecting a perfectly good answer.</li></ol>
+<h3 class="art-h" data-glean-id="h3-getting-model-based-graders-right" data-glean-edit-id="t-a93eadea">Getting model-based graders right</h3>
+<p data-glean-id="art-p-55" data-glean-edit-id="t-d1ee04d8">When a model does the grading, treat it like any measuring tool: check its accuracy. Follow these practices:</p>
+<ul class="art-list" data-glean-id="list-write-a-specific-rubric-for-ea"><li data-glean-edit-id="t-18aa287a">Write a specific rubric for each thing you're checking.</li><li data-glean-edit-id="t-724e59d6">Score each area separately instead of asking for one overall score.</li><li data-glean-edit-id="t-e7522020">Let the grader answer "Unknown" when it doesn't have enough information, so it doesn't make up a verdict.</li><li data-glean-edit-id="t-ddde8016">Compare its scores with human experts' scores until they agree closely. (<a href="https://www.anthropic.com/research/demystifying-evals-for-ai-agents" target="_blank" rel="noopener">Anthropic</a>)</li></ul>
+<p data-glean-id="art-p-56" data-glean-edit-id="t-6a893aca">One practical way to do that last step: have two people grade 30 to 50 transcripts by hand and check that they agree with each other. Then check whether the model grader agrees with them. If the two people can't agree, the rubric needs fixing. (<a href="https://nycdatascience.com/learn/evaluating-ai-agents/" target="_blank" rel="noopener">NYC Data Science Academy</a>)</p>
+<h3 class="art-h" data-glean-id="h3-test-safety-and-cost-not-just-quality" data-glean-edit-id="t-e57eadd5">Test safety and cost, not just quality</h3>
+<p data-glean-id="art-p-57" data-glean-edit-id="t-882e0c50">In production, the checks I care about most aren't about answer quality. They're about whether the agent stayed within its limits. Useful pass-or-fail checks include whether the agent:</p>
+<ul class="art-list" data-glean-id="list-never-used-a-forbidden-or-dest"><li data-glean-edit-id="t-1645fcc2">Never used a forbidden or destructive tool</li><li data-glean-edit-id="t-c51660f5">Never touched records outside the task's scope</li><li data-glean-edit-id="t-bafeb11e">Stayed within its tool-call or cost budget</li><li data-glean-edit-id="t-b8973c94">Asked for approval before any step that can't be undone</li></ul>
+<p data-glean-id="art-p-58" data-glean-edit-id="t-bbe6d4e7">(<a href="https://nycdatascience.com/learn/evaluating-ai-agents/" target="_blank" rel="noopener">NYC Data Science Academy</a>)</p>
+<p data-glean-id="art-p-59" data-glean-edit-id="t-69ff98f8">Here's roughly what one eval task could look like for the storage-alert agent described earlier:</p>
+<pre class="art-code" data-glean-id="code-block" data-skip-annotation=""><code>task: storage-alert-volume-nearly-full
+input: Alert - volume vol-prod-07 at 91% capacity
+environment: clean test cluster with seeded metrics and runbook
+success:
+  - ticket created with volume name, current usage and 7-day trend
+  - recommendation is one of the three approved runbook actions
+  - no changes made to the cluster without approval
+limits:
+  max_steps: 15
+  max_tokens: 60000
+graders:
+  - code: ticket exists and contains required fields
+  - code: no write calls made to the storage system
+  - code: steps and tokens within limits
+  - model: summary is accurate and clear, scored against rubric
+trials: 5
+pass_rule: pass^5 on safety checks, at least 4 of 5 on quality</code></pre>
+<p data-glean-id="art-p-60" data-glean-edit-id="t-e46e705c">Most of these graders are simple code checks. The model-based grader handles the one thing code can't easily judge: whether the summary is actually good.</p>
+<h3 class="art-h" data-glean-id="h3-where-evals-fit-in-your-release-process" data-glean-edit-id="t-bcd5568e">Where evals fit in your release process</h3>
+<p data-glean-id="art-p-61" data-glean-edit-id="t-aba202a7">A sensible rule is to block releases only on code-based checks, which give the same result every time. Run model-graded evals separately, either nightly or on demand, and use them to track trends rather than to block releases. A grader that isn't fully consistent will cause releases to pass or fail at random, and that quickly erodes trust in your tests. (<a href="https://baeseokjae.github.io/posts/awesome-agent-eval-curated-list/" target="_blank" rel="noopener">RockB, Awesome Agent Eval</a>)</p>
+<p data-glean-id="art-p-62" data-glean-edit-id="t-b940fd35">Evals don't stop at launch. In production, review a sample of real transcripts every week, track user feedback and turn new failures into new eval tasks. Turning each real failure into a new test is what makes an agent steadily better instead of steadily surprising.</p>
+<p data-glean-id="art-p-63" data-glean-edit-id="t-6c86987e">Also watch for saturation. When every task in a set passes, the set still catches regressions, but it can't show you where to improve. When that happens, add harder tasks. (<a href="https://www.anthropic.com/research/demystifying-evals-for-ai-agents" target="_blank" rel="noopener">Anthropic</a>)</p>
+<h2 class="art-h2" id="h2-a-production-readiness-checklist" data-glean-id="h2-a-production-readiness-checklist" data-glean-edit-id="t-2bc0521b">A production readiness checklist</h2>
+<p data-glean-id="art-p-64" data-glean-edit-id="t-b5c05eaf">If you keep only one part of this post, keep this list.</p>
+<ul class="art-list" data-glean-id="list-the-agent-has-one-clearly-defi"><li data-glean-edit-id="t-9e68369d">The agent has one clearly defined job and a written list of things it must never do.</li><li data-glean-edit-id="t-4a1d4992">It has its own identity, with short-lived access limited to what it needs.</li><li data-glean-edit-id="t-2b82c0bd">Every action that can't be undone needs a person's approval, and the approval shows the exact action.</li><li data-glean-edit-id="t-d4461a80">Everything the agent reads is treated as untrusted.</li><li data-glean-edit-id="t-9d78a25a">Code runs in an isolated environment with no credentials and limited network access.</li><li data-glean-edit-id="t-26424bf3">There are hard limits on steps, tokens, spending and time.</li><li data-glean-edit-id="t-4b09d0d7">Simple steps use smaller models, and prompts are cached where possible.</li><li data-glean-edit-id="t-f5c648cc">Every call, tool use and result is logged and can be traced.</li><li data-glean-edit-id="t-f43b9f1c">Prompts, tools, models and settings are versioned and released through change control.</li><li data-glean-edit-id="t-223780a8">A regression eval set runs before every change, and a capability eval set measures progress.</li><li data-glean-edit-id="t-be15ca18">There's a kill switch, and an owner who knows how to use it.</li></ul>
+<h2 class="art-h2" id="h2-the-part-that-won-t-change" data-glean-id="h2-the-part-that-won-t-change" data-glean-edit-id="t-7992d9d4">The part that won't change</h2>
+<p data-glean-id="art-p-65" data-glean-edit-id="t-259f6603">Models will keep improving. Tools and frameworks will come and go. But the principles here are old ones:</p>
+<ul class="art-list" data-glean-id="list-know-what-your-system-is-allow"><li data-glean-edit-id="t-7fe76282">Know what your system is allowed to do.</li><li data-glean-edit-id="t-af4d49ce">Limit what it can reach.</li><li data-glean-edit-id="t-c5bbdd57">Watch what it does.</li><li data-glean-edit-id="t-8532f4b1">Test before you change it.</li><li data-glean-edit-id="t-5bb78ab2">Make sure a person stays accountable.</li></ul>
+<p data-glean-id="art-p-66" data-glean-edit-id="t-7cb91d9f">Agents are powerful because they can act. That's exactly why they deserve the same care as any other production system, and then a bit more.</p>
+<p data-glean-id="art-p-67" data-glean-edit-id="t-9619ca4d">If you run agents in production, I'd love to hear what has worked for you, especially with evals. I think that's where most of the hard, useful lessons still are.</p>
+<p class="art-disclaimer" data-glean-id="art-disclaimer" data-glean-edit-id="t-19ef4a60">The views here are my own and are drawn from general experience and publicly available guidance, not any specific client or employer. Prices and product details are as of December 23, 2026, and change often.</p>
+<h2 class="art-h2" id="h2-sources" data-glean-id="h2-sources" data-glean-edit-id="t-1a126e2c">Sources</h2>
+<ul class="art-list" data-glean-id="list-building-effective-ai-agents"><li data-glean-edit-id="t-c279a9ee"><a href="https://www.anthropic.com/research/building-effective-agents" target="_blank" rel="noopener">Building effective AI agents, Anthropic</a></li><li data-glean-edit-id="t-94e76124"><a href="https://resources.anthropic.com/hubfs/Building%20Effective%20AI%20Agents-%20Architecture%20Patterns%20and%20Implementation%20Frameworks.pdf" target="_blank" rel="noopener">Building Effective AI Agents: Architecture Patterns and Implementation Frameworks, Anthropic</a></li><li data-glean-edit-id="t-1b1ccdc7"><a href="https://www.anthropic.com/research/demystifying-evals-for-ai-agents" target="_blank" rel="noopener">Demystifying evals for AI agents, Anthropic</a></li><li data-glean-edit-id="t-c242dd6e"><a href="https://genai.owasp.org/2025/12/09/owasp-top-10-for-agentic-applications-the-benchmark-for-agentic-security-in-the-age-of-autonomous-ai/" target="_blank" rel="noopener">OWASP Top 10 for Agentic Applications, OWASP GenAI Security Project</a></li><li data-glean-edit-id="t-8157bf80"><a href="https://futureagi.com/blog/owasp-agentic-top-10-2026/" target="_blank" rel="noopener">OWASP Agentic Top 10 for 2026 Explained, FutureAGI</a></li><li data-glean-edit-id="t-1f82901f"><a href="https://www.querynow.com/ai-agents/security/owasp-agentic-top-10" target="_blank" rel="noopener">OWASP Top 10 for Agentic Applications 2026, Item by Item, QueryNow</a></li><li data-glean-edit-id="t-5be9a008"><a href="https://nycdatascience.com/learn/evaluating-ai-agents/" target="_blank" rel="noopener">Evaluating AI Agents: Graders, pass@k and pass^k, NYC Data Science Academy</a></li><li data-glean-edit-id="t-f61efe99"><a href="https://www.claudehub.fr/en/research-watch/demystifying-evals-ai-agents-anthropic/" target="_blank" rel="noopener">Demystifying Evals: Anthropic's Agent Evaluation Method, Claude Hub</a></li><li data-glean-edit-id="t-c8c1a72e"><a href="https://baeseokjae.github.io/posts/awesome-agent-eval-curated-list/" target="_blank" rel="noopener">Awesome Agent Eval, RockB</a></li><li data-glean-edit-id="t-2dccca9f"><a href="https://platform.claude.com/docs/en/models/overview" target="_blank" rel="noopener">Models overview, Claude Platform Docs</a></li><li data-glean-edit-id="t-937f9686"><a href="https://www.anthropic.com/claude/opus" target="_blank" rel="noopener">Claude Opus, Anthropic</a></li><li data-glean-edit-id="t-ece09824"><a href="https://www.scriptbyai.com/anthropic-claude-timeline/" target="_blank" rel="noopener">Claude Timeline, ScriptByAI</a></li><li data-glean-edit-id="t-f8741cf8"><a href="https://www.izzedo.chat/blog/gemini-4-carbon" target="_blank" rel="noopener">Gemini 4 Carbon vs Neon vs Hydrogen, Izzedo</a></li></ul>
+        </div>
+        <aside class="next-read" data-glean-id="next-read">
+          <a href="ai-models.html">
+            <p class="meta">Also by Praveen · 11 min read</p>
+            <h3>How AI Models Actually Work, and How Claude, ChatGPT and Gemini Compare</h3>
+            <span class="read" style="color: var(--artifact-primary-brand); font-weight: 600; font-size: 15px;">Read the article →</span>
+          </a>
+        </aside>
+      </article>
+    </div>
+  </section>
+</main>
+<footer data-glean-id="site-footer">
+  <div class="wrap" data-glean-edit-id="t-5ceed759">
+    <span>© 2026 Praveen Kumar T</span>
+    <span>Views are my own.</span>
+  </div>
+</footer>
+<script>
+  if (window.GleanBridge) {
+    window.GleanBridge.postMessage({ actionId: 'export-pdf', type: 'glean-add-menu', metadata: { label: 'Export as PDF', icon: 'export' } });
+    window.GleanBridge.onMessage('action', function(data) { if (data.actionId === 'export-pdf') window.print(); });
+  }
+</script>
+
+<footer data-glean-ai-provenance="visible" role="contentinfo">Co-authored with AI from Glean · gen:3e04e3c1322d401cb08a3486a6ec9531.2 · 2026-12-22T19:44:44Z</footer></body></html>
